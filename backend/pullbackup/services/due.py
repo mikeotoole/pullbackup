@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from apscheduler.triggers.cron import CronTrigger
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from ..config import settings
 
@@ -65,6 +65,26 @@ _PERMANENT_FAILURES = (
     "run owner failed: PathNotAllowed",
     "run owner failed: ValueError",
 )
+
+
+def _current_seq(session: Session, task_id: Optional[int]) -> int:
+    """The scheduling tier new work joins: the highest `queue_seq` of OTHER rows.
+
+    Excluding the caller's own row keeps the number bounded (a lone failing
+    task does not climb forever) and makes the position a pure function of the
+    persisted queue, so it is identical after a restart.
+    """
+    query = select(func.max(TaskDue.queue_seq))
+    if task_id is not None:
+        query = query.where(TaskDue.task_id != task_id)
+    return session.exec(query).one() or 0
+
+
+def _new_row(session: Session, task_id: int, due_at: datetime, now: datetime) -> TaskDue:
+    return TaskDue(
+        task_id=task_id, due_at=due_at, status=DUE, updated_at=now,
+        queue_seq=_current_seq(session, task_id),
+    )
 
 
 def _now() -> datetime:
@@ -207,7 +227,7 @@ def reconcile_task(session: Session, task: Task, now: Optional[datetime] = None)
         # write boundary does not repair rows that already exist.
         row = session.get(TaskDue, task.id)
         if row is None:
-            row = TaskDue(task_id=int(task.id), due_at=now)
+            row = _new_row(session, int(task.id), now, now)
         if row.status != BLOCKED or "cron" not in (row.last_error or ""):
             row.status, row.wait_reason, row.retry_at = BLOCKED, None, None
             row.last_error = f"invalid cron expression {task.cron!r}: edit the task to fix its schedule"[:500]
@@ -237,12 +257,13 @@ def reconcile_task(session: Session, task: Task, now: Optional[datetime] = None)
     session.add(task)
     row = session.get(TaskDue, task.id)
     if row is None:
-        row = TaskDue(task_id=task.id, due_at=first, status=DUE, updated_at=now)
+        row = _new_row(session, task.id, first, now)
     elif _note_occurrence_during_run(session, row, first, latest):
         pass  # recorded as the one follow-up behind the active run
     elif row.status == EXHAUSTED:
         # "until the next normal schedule": a fresh occurrence re-arms it.
         row.status, row.attempts, row.retry_at, row.last_error = DUE, 0, None, ""
+        row.queue_seq = _current_seq(session, task.id)  # a new obligation: current tier
     # due / retry / blocked: already owed (or deliberately held); coalesce.
     row.updated_at = now
     session.add(row)
@@ -309,13 +330,13 @@ def record_tick(task_id: int) -> None:
             task.schedule_baseline_at = upcoming  # account for it exactly once
             session.add(task)
             if row is None:
-                row = TaskDue(task_id=task.id, due_at=now, status=DUE, updated_at=now)
+                row = _new_row(session, task.id, now, now)
                 session.add(row)
             elif _note_occurrence_during_run(session, row, upcoming):
                 session.add(row)
             session.commit()
         elif row is None and not _run_covers(session, task_id, baseline):
-            row = TaskDue(task_id=task.id, due_at=now, status=DUE, updated_at=now)
+            row = _new_row(session, task.id, now, now)
             task.schedule_baseline_at = max(baseline or now, now)
             session.add(task)
             session.add(row)
@@ -363,6 +384,9 @@ def apply_run_outcome(session: Session, row: TaskDue, run: Run, now: Optional[da
             else:
                 row.status = RETRY
                 row.retry_at = now + timedelta(seconds=backoff_seconds(row.attempts))
+                # FAIRNESS: a spent attempt yields. Behind everything queued
+                # right now; `due_at` (occurrence identity) is untouched.
+                row.queue_seq = _current_seq(session, row.task_id) + 1
         row.updated_at = now
         session.add(row)
 
@@ -373,6 +397,7 @@ def _finish(session: Session, row: TaskDue, follow_up: Optional[datetime], now: 
         return
     row.due_at, row.newer_due_at = follow_up, None
     row.status, row.attempts, row.retry_at = DUE, 0, None
+    row.queue_seq = _current_seq(session, row.task_id)  # follow-up = new obligation
     row.run_id, row.wait_reason, row.last_error, row.updated_at = None, None, "", now
     session.add(row)
 
@@ -423,6 +448,7 @@ def _settle_row(session: Session, row: TaskDue, now: datetime) -> None:
             row.newer_due_at = None
             if row.status == EXHAUSTED:
                 row.status, row.attempts, row.retry_at, row.last_error = DUE, 0, None, ""
+                row.queue_seq = _current_seq(session, row.task_id)
             row.updated_at = now
             session.add(row)
 
@@ -458,6 +484,7 @@ def on_task_edited(session: Session, task: Task, *, schedule_changed: bool, now:
     elif row is not None and row.status in (BLOCKED, EXHAUSTED):
         # Any other edit may have fixed what blocked it.
         row.status, row.attempts, row.retry_at, row.last_error = DUE, 0, None, ""
+        row.queue_seq = _current_seq(session, row.task_id)
         row.updated_at = now
         session.add(row)
     session.flush()

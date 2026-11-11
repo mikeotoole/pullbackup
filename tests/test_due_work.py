@@ -117,6 +117,8 @@ def transfer(tmp_path, monkeypatch):
         "i=0\n"
         'while [ ! -f "$PULLBACK_TEST_RELEASE" ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done\n'
         'if [ -f "$PULLBACK_TEST_EXIT" ]; then exit "$(cat "$PULLBACK_TEST_EXIT")"; fi\n'
+        'for arg in "$@"; do case "$arg" in *:/remote/*) key=$(basename "${arg%/}");; esac; done\n'
+        'if [ -n "$key" ] && [ -f "$PULLBACK_TEST_EXIT.$key" ]; then exit "$(cat "$PULLBACK_TEST_EXIT.$key")"; fi\n'
         "exit 0\n"
     )
     script.chmod(0o755)
@@ -135,8 +137,8 @@ def transfer(tmp_path, monkeypatch):
         def hold(self):
             release.unlink(missing_ok=True)
 
-        def fail_with(self, code: int):
-            exit_code.write_text(str(code))
+        def fail_with(self, code: int, key=None):
+            exit_code.write_text(str(code)) if key is None else Path(f"{exit_code}.{key}").write_text(str(code))
 
     t = T()
     yield t

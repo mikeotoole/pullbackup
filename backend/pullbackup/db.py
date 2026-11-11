@@ -37,6 +37,11 @@ def _ensure_columns() -> None:
             ("schedule_baseline_at", "DATETIME"),
             ("schedule_epoch_at", "DATETIME"),
         ],
+        "taskdue": [
+            # Scheduling order for same-source fairness; existing rows start in
+            # one tier and fall back to due_at order, exactly as before.
+            ("queue_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ],
     }
     with engine.connect() as conn:
         for table, cols in wanted.items():

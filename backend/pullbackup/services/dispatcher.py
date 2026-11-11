@@ -20,10 +20,16 @@ execution is started in the same step, so every pending row has an owner in
 `_run_owners` and the orphan watchdog can never reap queued work: queued work
 is a `TaskDue` row, not a `Run` row.
 
-Fairness: rows are walked oldest-due first, and scopes claimed by an older
-row that could not start are held for the rest of the pass, so a younger
-sibling cannot jump it — while an unrelated younger task still proceeds
-(no head-of-line blocking).
+Fairness: rows are walked in `(queue_seq, due_at, task_id)` order. `due_at` is
+the owed occurrence's identity and never moves; `queue_seq` is the separate,
+persisted scheduling tier (see `due._current_seq`). A failed attempt that
+spends a retry is moved behind every row queued at that moment, so a ready
+sibling runs before the next expensive retry; work that arrives later joins the
+current tier and loses the tie to the older retry, so the retry waits only for
+the siblings queued before it failed. Scopes claimed by an earlier row that
+could not start are held for the rest of the pass, so a later sibling cannot
+jump it, while an unrelated source still proceeds (no head-of-line blocking).
+A running job is never interrupted to be time-sliced.
 """
 import asyncio
 import logging
@@ -92,7 +98,10 @@ async def dispatch_due() -> list[int]:
             count = len(active)
             limit = settings.max_concurrent_runs
 
-            rows = session.exec(select(TaskDue).order_by(TaskDue.due_at)).all()
+            rows = sorted(
+                session.exec(select(TaskDue)).all(),
+                key=lambda r: (r.queue_seq, due.aware(r.due_at), r.task_id),
+            )
             claimed_sources: set[int] = set()
             claimed_dests: list[tuple[str, ...]] = []
             for row in rows:

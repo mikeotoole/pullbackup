@@ -135,3 +135,8 @@ class TaskDue(SQLModel, table=True):
     # An occurrence that arrived while a run was active: coalesced to ONE follow-up.
     newer_due_at: Optional[datetime] = None
     updated_at: datetime = Field(default_factory=utcnow)
+    # Scheduling ORDER, separate from `due_at` (which is occurrence identity and
+    # must not move). The dispatcher admits `(queue_seq, due_at, task_id)`. A
+    # failed attempt that spends a retry moves the row behind everything queued
+    # at that moment; new / re-armed / follow-up debt joins the current maximum.
+    queue_seq: int = 0

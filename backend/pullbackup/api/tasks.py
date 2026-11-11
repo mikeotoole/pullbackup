@@ -127,6 +127,7 @@ class TaskOut(TaskFields):
     due_at: Optional[datetime] = None
     due_status: Optional[str] = None
     wait_reason: Optional[str] = None
+    due_queue_seq: Optional[int] = None
     retry_at: Optional[datetime] = None
     due_attempts: int = 0
     due_error: Optional[str] = None
@@ -161,6 +162,7 @@ def _due_fields(session: Session, t: Task) -> dict:
         due_at=row.due_at,
         due_status=row.status,
         wait_reason=row.wait_reason,
+        due_queue_seq=row.queue_seq,
         retry_at=row.retry_at,
         due_attempts=row.attempts,
         due_error=row.last_error or None,
