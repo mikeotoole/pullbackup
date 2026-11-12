@@ -108,6 +108,14 @@ class Run(SQLModel, table=True):
     files_transferred: Optional[int] = None
     error_message: str = ""
     log_filename: str = ""  # relative to settings.log_dir
+    # Honest coverage of a FAILED rsync attempt (services/rsync_coverage.py).
+    # "" = no claim (every legacy row, every success, every ordinary failure).
+    # `omitted_count` is the number of vanished entries the log proved, and
+    # `prior_success_run_id` is the last COMPLETE success when this attempt
+    # ended, so the evidence survives later runs. Never set on a success.
+    coverage: str = ""
+    omitted_count: Optional[int] = None
+    prior_success_run_id: Optional[int] = None
 
     task: Optional[Task] = Relationship(back_populates="runs")
 
@@ -140,3 +148,7 @@ class TaskDue(SQLModel, table=True):
     # failed attempt that spends a retry moves the row behind everything queued
     # at that moment; new / re-armed / follow-up debt joins the current maximum.
     queue_seq: int = 0
+    # Set only while the row is HELD (`exhausted`) because the last attempt
+    # finished incomplete (rsync_coverage.INCOMPLETE_VANISHED): unpaid coverage
+    # debt that is not retried automatically. "" for every other row.
+    coverage: str = ""

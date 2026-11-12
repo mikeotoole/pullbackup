@@ -18,6 +18,7 @@ const REASONS: Record<string, string> = {
   running: "a run is in progress",
   retrying: "last attempt failed; retry scheduled",
   retries_exhausted: "automatic retries used up",
+  coverage_incomplete: "the last attempt finished incomplete (source files vanished); not retried automatically",
   blocked: "configuration invalid; edit the task",
   last_attempt_failed: "the latest attempt failed",
   last_attempt_cancelled: "the latest attempt was cancelled",

@@ -147,6 +147,7 @@ def project(
     due_status: Optional[str] = None,
     active_run: bool = False,
     latest_attempt: Optional[tuple] = None,
+    due_coverage: str = "",
 ) -> Freshness:
     """The projection. Pure: every input is a value the caller read."""
     now = _aware(now)
@@ -185,6 +186,7 @@ def project(
     reason = _owed_reason(
         first, due_status, active_run, latest_attempt,
         default="never_succeeded" if last_success is None else "missed",
+        due_coverage=due_coverage,
     )
     if now <= deadline:
         if reason in ("never_succeeded", "missed"):
@@ -193,11 +195,13 @@ def project(
     return Freshness(STALE, reason, KUMA_STATUS[STALE], first, deadline, **identity)
 
 
-def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default) -> str:
+def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default, due_coverage="") -> str:
     """Why an owed backup has not been delivered. Evidence only: never changes state."""
     if due_status == due.BLOCKED:
         return DUE_STATUS_REASON[due.BLOCKED]
     if due_status == due.EXHAUSTED:
+        if due_coverage:
+            return "coverage_incomplete"
         return DUE_STATUS_REASON[due.EXHAUSTED]
     if active_run or due_status == due.DISPATCHED:
         return DUE_STATUS_REASON[due.DISPATCHED]
@@ -250,4 +254,5 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         due_status=None if row is None else row.status,
         active_run=active,
         latest_attempt=None if attempt is None else (attempt.state, _aware(attempt.started_at)),
+        due_coverage="" if row is None else row.coverage,
     )

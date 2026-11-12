@@ -34,6 +34,7 @@ from sqlmodel import Session, func, select
 from ..config import settings
 
 from ..models import Run, RunState, Task, TaskDue, utcnow
+from . import rsync_coverage
 
 log = logging.getLogger(__name__)
 
@@ -263,6 +264,7 @@ def reconcile_task(session: Session, task: Task, now: Optional[datetime] = None)
     elif row.status == EXHAUSTED:
         # "until the next normal schedule": a fresh occurrence re-arms it.
         row.status, row.attempts, row.retry_at, row.last_error = DUE, 0, None, ""
+        row.coverage = ""
         row.queue_seq = _current_seq(session, task.id)  # a new obligation: current tier
     # due / retry / blocked: already owed (or deliberately held); coalesce.
     row.updated_at = now
@@ -366,15 +368,28 @@ def apply_run_outcome(session: Session, row: TaskDue, run: Run, now: Optional[da
         session.delete(row)
     else:  # failed
         message = run.error_message or ""
-        if any(message.startswith(prefix) for prefix in _INFRASTRUCTURE_FAILURES):
+        if run.coverage == rsync_coverage.INCOMPLETE_VANISHED:
+            # Evidenced completed-with-vanished-entries. The whole tree was just
+            # scanned for hours; an immediate full rescan of the same live
+            # condition would only repeat it and starve siblings. HOLD the debt
+            # (`exhausted`, visibly) without spending a retry. It stays owed:
+            # freshness reports stale/coverage_incomplete, and the next real
+            # occurrence or an operator run re-arms it.
+            row.status, row.run_id, row.wait_reason = EXHAUSTED, None, None
+            row.retry_at, row.last_error = None, message[:500]
+            row.coverage = run.coverage
+        elif any(message.startswith(prefix) for prefix in _INFRASTRUCTURE_FAILURES):
             row.status, row.run_id, row.wait_reason = DUE, None, None
             row.retry_at = None
+            row.coverage = ""
         elif any(marker in message for marker in _PERMANENT_FAILURES):
             # Invalid configuration: retrying cannot help. Visibly blocked
             # until the task is edited; the failed run row carries the detail.
             row.status, row.run_id, row.wait_reason = BLOCKED, None, None
             row.retry_at, row.last_error = None, message[:500]
+            row.coverage = ""
         else:
+            row.coverage = ""
             row.attempts += 1
             row.last_error = message[:500]
             row.run_id = None
@@ -399,6 +414,7 @@ def _finish(session: Session, row: TaskDue, follow_up: Optional[datetime], now: 
     row.status, row.attempts, row.retry_at = DUE, 0, None
     row.queue_seq = _current_seq(session, row.task_id)  # follow-up = new obligation
     row.run_id, row.wait_reason, row.last_error, row.updated_at = None, None, "", now
+    row.coverage = ""
     session.add(row)
 
 
@@ -448,6 +464,7 @@ def _settle_row(session: Session, row: TaskDue, now: datetime) -> None:
             row.newer_due_at = None
             if row.status == EXHAUSTED:
                 row.status, row.attempts, row.retry_at, row.last_error = DUE, 0, None, ""
+                row.coverage = ""
                 row.queue_seq = _current_seq(session, row.task_id)
             row.updated_at = now
             session.add(row)
@@ -484,6 +501,7 @@ def on_task_edited(session: Session, task: Task, *, schedule_changed: bool, now:
     elif row is not None and row.status in (BLOCKED, EXHAUSTED):
         # Any other edit may have fixed what blocked it.
         row.status, row.attempts, row.retry_at, row.last_error = DUE, 0, None, ""
+        row.coverage = ""
         row.queue_seq = _current_seq(session, row.task_id)
         row.updated_at = now
         session.add(row)

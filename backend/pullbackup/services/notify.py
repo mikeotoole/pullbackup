@@ -49,6 +49,10 @@ async def dispatch(run_id: int) -> None:
     cancelled = run.state == RunState.cancelled
     ok = run.state == RunState.success
     label = "cancelled" if cancelled else ("succeeded" if ok else "FAILED")
+    if run.coverage == "incomplete_vanished" and not ok and not cancelled:
+        # A distinct word: not "succeeded" (files were not copied) and not a
+        # bare failure. Counts only; the vanished paths stay in the run log.
+        label = "INCOMPLETE (rsync 24: source entries vanished)"
     mb = run.bytes_transferred or 0
     body = (
         f"pullback: task '{task.name}' {label}\n"
@@ -56,6 +60,8 @@ async def dispatch(run_id: int) -> None:
         f"  dest:   {task.local_path}\n"
         f"  exit:   {run.exit_code}  files={run.files_transferred}  bytes={mb}"
     )
+    if run.coverage and run.omitted_count is not None:
+        body += f"\n  omitted: {run.omitted_count} vanished entr{'y' if run.omitted_count == 1 else 'ies'}; last complete success unchanged"
 
     if task.notify_matrix and (not ok or task.notify_matrix_on_success):
         await _matrix_send(body)

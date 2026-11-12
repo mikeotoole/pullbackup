@@ -66,7 +66,7 @@ export function RunHistory() {
             {sorted.map((r) => (
               <tr key={r.id} className="border-t border-border hover:bg-panel align-top">
                 <td className="px-3 py-2 font-mono text-xs">{r.id}</td>
-                <td className="px-3 py-2"><StatusPill state={r.state} /></td>
+                <td className="px-3 py-2"><StatusPill state={r.state} />{r.coverage === "incomplete_vanished" ? <span data-run-coverage="incomplete_vanished" className="ml-1 text-xs text-warning" title="exit 24: source files vanished; not a complete backup">incomplete</span> : null}</td>
                 <td className="px-3 py-2 text-muted text-xs">{fmtTime(r.started_at)}</td>
                 <td className="px-3 py-2 text-muted text-xs">{fmtDur(r.started_at, r.finished_at)}</td>
                 <td className="px-3 py-2 text-muted text-xs">
@@ -94,6 +94,7 @@ export function RunHistory() {
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0">
                   <StatusPill state={r.state} />
+                  {r.coverage === "incomplete_vanished" ? <span data-run-coverage="incomplete_vanished" className="text-xs text-warning">incomplete</span> : null}
                   <span className="font-mono text-xs text-muted">#{r.id}</span>
                 </div>
                 <Link to={`/runs/${r.id}`} className="text-muted hover:text-white text-xs min-h-[44px] flex items-center gap-1 px-1" title="view log">log<ExternalLinkIcon className="w-3.5 h-3.5" /></Link>

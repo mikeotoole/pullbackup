@@ -17,7 +17,7 @@ from sqlmodel import Session, select
 from ..config import settings
 from ..db import engine
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
-from . import due, fs
+from . import due, fs, rsync_coverage
 
 # concurrency control
 _global_sem = asyncio.Semaphore(settings.max_concurrent_runs)
@@ -874,6 +874,20 @@ async def _execute_run(run_id: int) -> int:
                 )
             elif exit_code != 0:
                 run.error_message = f"rsync exited {exit_code}"
+                if task.task_type == "rsync":
+                    claim = rsync_coverage.classify_rsync(exit_code, log_path)
+                    if claim.coverage:
+                        # Still `failed`: 24 is never success. The claim only
+                        # records WHY and how much, and lets due.py hold the
+                        # debt instead of rescanning the whole tree.
+                        run.coverage = claim.coverage
+                        run.omitted_count = claim.omitted
+                        run.error_message = claim.message
+                        run.prior_success_run_id = session.exec(
+                            select(Run.id)
+                            .where(Run.task_id == run.task_id, Run.state == RunState.success)
+                            .order_by(Run.finished_at.desc())
+                        ).first()
             session.add(run)
             # Settle the due obligation in the SAME transaction that makes the
             # run terminal, so a success clears the debt it satisfied

@@ -69,6 +69,8 @@ export type Task = {
   retry_at?: string | null;
   due_attempts?: number;
   due_error?: string | null;
+  /** Set while the debt is HELD for an evidenced incomplete rsync (vanished files). */
+  due_coverage?: string | null;
   /** Finish time of the newest SUCCESSFUL run; a later failure never advances it. */
   last_success_at?: string | null;
   /** The ONE successful-backup freshness projection (server: services/freshness.py). */
@@ -97,6 +99,10 @@ export type Run = {
   bytes_transferred: number | null;
   files_transferred: number | null;
   error_message: string;
+  /** "incomplete_vanished" = failed, but only because source files vanished; "" = no claim. */
+  coverage?: string;
+  omitted_count?: number | null;
+  prior_success_run_id?: number | null;
   log_filename: string;
 };
 

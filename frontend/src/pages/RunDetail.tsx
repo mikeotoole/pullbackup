@@ -38,6 +38,11 @@ export function RunDetail() {
           <div><span className="text-muted">Exit code:</span> {run.exit_code ?? "—"}</div>
           <div><span className="text-muted">Files:</span> {run.files_transferred ?? "—"}</div>
           <div><span className="text-muted">Bytes:</span> {run.bytes_transferred?.toLocaleString() ?? "—"}</div>
+          {run.coverage === "incomplete_vanished" && (
+            <div className="col-span-2" data-run-coverage="incomplete_vanished">
+              <span className="text-muted">Coverage:</span> incomplete — {run.omitted_count ?? "?"} source entries vanished; last complete success {run.prior_success_run_id ? `was run #${run.prior_success_run_id}` : "none"}
+            </div>
+          )}
         </div>
       )}
       <pre className="bg-bg border border-border rounded p-3 text-xs overflow-x-auto h-[60vh] overflow-y-auto whitespace-pre-wrap">{log || "(waiting for log…)"}<div ref={endRef} /></pre>

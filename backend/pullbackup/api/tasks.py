@@ -131,6 +131,7 @@ class TaskOut(TaskFields):
     retry_at: Optional[datetime] = None
     due_attempts: int = 0
     due_error: Optional[str] = None
+    due_coverage: Optional[str] = None
     last_success_at: Optional[datetime] = None
     # The ONE successful-backup freshness projection (services/freshness.py),
     # shared with the UI and the Kuma pushes. Never recomputed elsewhere.
@@ -166,6 +167,7 @@ def _due_fields(session: Session, t: Task) -> dict:
         retry_at=row.retry_at,
         due_attempts=row.attempts,
         due_error=row.last_error or None,
+        due_coverage=row.coverage or None,
     )
     return out
 

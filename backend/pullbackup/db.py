@@ -41,11 +41,19 @@ def _ensure_columns() -> None:
             # Scheduling order for same-source fairness; existing rows start in
             # one tier and fall back to due_at order, exactly as before.
             ("queue_seq", "INTEGER NOT NULL DEFAULT 0"),
+            ("coverage", "VARCHAR NOT NULL DEFAULT ''"),
+        ],
+        "run": [
+            ("coverage", "VARCHAR NOT NULL DEFAULT ''"),
+            ("omitted_count", "INTEGER"),
+            ("prior_success_run_id", "INTEGER"),
         ],
     }
     with engine.connect() as conn:
         for table, cols in wanted.items():
             existing = {r[1] for r in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()}
+            if not existing:
+                continue  # table absent (partial schema); create_all owns creation
             for name, ddl in cols:
                 if name not in existing:
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")

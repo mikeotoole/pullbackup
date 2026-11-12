@@ -23,7 +23,7 @@ const WAIT_REASONS: Record<string, string> = {
   task_active: "already running",
 };
 
-export type DueView = { kind: "queued" | "retry" | "exhausted" | "blocked"; text: string; title: string };
+export type DueView = { kind: "queued" | "retry" | "exhausted" | "blocked" | "incomplete"; text: string; title: string };
 
 /** What the row should say about retained work, or null when it owes nothing visible. */
 export function dueView(t: Task): DueView | null {
@@ -39,6 +39,9 @@ export function dueView(t: Task): DueView | null {
         title: t.due_error ? `last failure: ${t.due_error}` : "the last run failed; it will be retried automatically",
       };
     case "exhausted":
+      if (t.due_coverage === "incomplete_vanished") {
+        return { kind: "incomplete", text: "incomplete · files vanished", title: `${t.due_error ?? "source files vanished during the transfer"}. Not retried automatically; the last complete backup is unchanged. The next schedule or a manual run will try again.` };
+      }
       return { kind: "exhausted", text: "retries exhausted", title: t.due_error ? `last failure: ${t.due_error}` : "automatic retries are used up; the next schedule or a manual run will try again" };
     case "blocked":
       return { kind: "blocked", text: "blocked · edit task", title: t.due_error ? `cannot run: ${t.due_error}` : "this task's configuration is invalid; edit it to continue" };
@@ -50,7 +53,7 @@ export function dueView(t: Task): DueView | null {
 export function DueMarker({ task }: { task: Task }) {
   const view = dueView(task);
   if (!view) return null;
-  const bad = view.kind === "exhausted" || view.kind === "blocked";
+  const bad = view.kind === "exhausted" || view.kind === "blocked" || view.kind === "incomplete";
   return (
     <span
       data-due-state={view.kind}
