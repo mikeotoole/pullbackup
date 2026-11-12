@@ -71,7 +71,7 @@ def _dest_key(task: Task):
     return runner._destination_key(task)
 
 
-def _freeze_queue_allowance(session, row, task, reason, active, dests_by_task) -> None:
+def _freeze_queue_allowance(session, row, task, reason, active_ids, dests_by_task) -> None:
     """Freeze ONE finite freshness allowance for this occurrence (see freshness.py).
 
     Only for a first-attempt `due` row held by a legitimate wait on ACTIVE
@@ -93,9 +93,14 @@ def _freeze_queue_allowance(session, row, task, reason, active, dests_by_task) -
         key = _dest_key(task)
     except Exception:
         key = None
-    for run in active:
-        other = session.get(Task, run.task_id)
+    for task_id in dict.fromkeys(active_ids):
+        other = session.get(Task, task_id)
         if other is None:
+            continue
+        peer_due = session.get(TaskDue, other.id)
+        if peer_due is not None and (peer_due.attempts or 0) > 0:
+            # A blocker that is itself a failed retry is churn, not healthy
+            # predicted service: it buys no allowance.
             continue
         if reason == "source_busy" and other.source_id == task.source_id:
             blockers.append(other.id)
@@ -149,6 +154,9 @@ async def dispatch_due() -> list[int]:
                 except Exception:
                     pass
             count = len(active)
+            # Everything that holds a slot: already-active runs, then peers
+            # admitted earlier in THIS pass (they block later siblings too).
+            active_ids: list[int] = [run.task_id for run in active]
             limit = settings.max_concurrent_runs
 
             rows = sorted(
@@ -205,7 +213,7 @@ async def dispatch_due() -> list[int]:
                     claimed_sources.add(task.source_id)
                     if key is not None:
                         claimed_dests.append(key)
-                    _freeze_queue_allowance(session, row, task, reason, active, dests_by_task)
+                    _freeze_queue_allowance(session, row, task, reason, active_ids, dests_by_task)
                     if row.wait_reason != reason:
                         row.wait_reason = reason
                         row.updated_at = now
@@ -218,8 +226,10 @@ async def dispatch_due() -> list[int]:
                 session.add(row)
                 active_tasks.add(task.id)
                 active_sources.add(task.source_id)
+                active_ids.append(task.id)
                 if key is not None:
                     dests.append(key)
+                    dests_by_task[task.id] = key
                 count += 1
                 started.append(run.id)
             session.commit()

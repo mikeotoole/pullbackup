@@ -75,6 +75,16 @@ describe("freshness marker", () => {
     expect(host.textContent).toContain("queued within budget");
   });
 
+  it.each([
+    ["running", "running within budget"],
+    ["retrying", "backup delayed"],
+    ["awaiting_start", "backup delayed"],
+  ])("labels a within-budget %s obligation from its reason, never as queued", (reason, text) => {
+    const v = freshnessView(task({ freshness: { ...fresh("delayed", reason), queue_allowance_seconds: 900, within_queue_budget: true } }));
+    expect(v.text).toBe(text);
+    expect(v.title).not.toContain("busy source");
+  });
+
   it("stays quiet for an older server that sends no projection", () => {
     expect(marks(mount([task({ freshness: undefined })]))).toEqual([]);
     expect(freshnessView(task({ freshness: null }))).toBeNull();

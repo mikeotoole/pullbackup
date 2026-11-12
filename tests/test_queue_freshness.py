@@ -410,3 +410,104 @@ def test_the_projection_re_caps_a_corrupt_oversized_persisted_allowance():
     f = q(CRON_H, at(2026, 6, 1, 20), 10 ** 7, occ, success=ok(at(2026, 6, 1, 9, 0, 5), 60))
     assert f.queue_allowance_seconds == int(freshness.queue_allowance_cap(H)) == 900
     assert f.state == "stale"
+
+
+# ------------------------------------- review round: retry / same-pass / churn
+
+
+def _no_start(monkeypatch):
+    from pullbackup.services import runner
+    monkeypatch.setattr(runner, "start_admitted_run", lambda run_id: None)
+
+
+def _finish_peer_run(engine, peer):
+    from sqlmodel import select
+    with Session(engine) as s:
+        for r in s.exec(select(Run).where(Run.task_id == peer, Run.state == RunState.running)).all():
+            r.state, r.finished_at = RunState.success, r.started_at + timedelta(seconds=1200)
+            s.add(r)
+        s.commit()
+
+
+def test_a_failed_attempt_never_gets_its_allowance_back_when_the_retry_is_dispatched(sqlite_engine, tmp_path, clock, monkeypatch):
+    _no_start(monkeypatch)
+    peer, sib = _setup(sqlite_engine, tmp_path, clock)
+    _dispatch()
+    assert _row(sqlite_engine, sib).queue_grace_seconds == 900
+    _finish_peer_run(sqlite_engine, peer)
+    clock.now = at(2026, 6, 1, 10, 1)
+    assert len(_dispatch()) == 1  # sibling admitted
+    with Session(sqlite_engine) as s:
+        row = s.get(TaskDue, sib)
+        run = s.get(Run, row.run_id)
+        run.state, run.error_message, run.finished_at = RunState.failed, "boom", clock.now
+        s.add(run)
+        due.apply_run_outcome(s, row, run, clock.now)
+        s.commit()
+    row = _row(sqlite_engine, sib)
+    assert row.status == due.RETRY and row.attempts == 1
+    clock.now = due.aware(row.retry_at) + timedelta(seconds=1)
+    _dispatch()
+    row = _row(sqlite_engine, sib)
+    assert row.status == due.DISPATCHED and row.attempts == 1
+    base = at(2026, 6, 1, 10, 0) + timedelta(seconds=freshness.grace_seconds(H, (60,)))
+    f = _project(sqlite_engine, sib, base + timedelta(seconds=1))
+    assert (f.state, f.queue_allowance_seconds, f.within_queue_budget) == ("stale", 0, False)
+    assert f.last_success_started_at == at(2026, 6, 1, 9, 0, 5)
+
+
+def test_peers_admitted_earlier_in_the_same_pass_are_blockers_for_the_freezer(sqlite_engine, tmp_path, clock, monkeypatch):
+    _no_start(monkeypatch)
+    clock.now = at(2026, 6, 1, 10, 0, 30)
+    src = make_source(sqlite_engine)
+    peer = make_task(sqlite_engine, tmp_path, src, 1, clock.now, cron="*/30 * * * *")
+    sib = make_task(sqlite_engine, tmp_path, src, 2, clock.now, cron=CRON_H)
+    _add_run(sqlite_engine, peer, RunState.success, at(2026, 5, 31, 1), 1200)
+    _add_run(sqlite_engine, sib, RunState.success, at(2026, 6, 1, 9, 0, 5), 60)
+    with Session(sqlite_engine) as s:
+        for tid, seq in ((peer, 0), (sib, 1)):
+            t = s.get(Task, tid)
+            t.created_at, t.schedule_baseline_at = at(2026, 5, 1), at(2026, 6, 1, 9, 59)
+            s.add(t)
+            s.add(TaskDue(task_id=tid, due_at=at(2026, 6, 1, 10, 0), status=due.DUE, queue_seq=seq))
+        s.commit()
+    started = _dispatch()
+    assert len(started) == 1 and _row(sqlite_engine, peer).status == due.DISPATCHED
+    row = _row(sqlite_engine, sib)
+    assert row.wait_reason == "source_busy" and row.queue_grace_seconds == 900
+
+
+@pytest.mark.parametrize("limit,same_source,expected", [(1, False, "capacity"), (2, False, "destination_busy")])
+def test_same_pass_admissions_also_block_by_capacity_and_destination(sqlite_engine, tmp_path, clock, monkeypatch, limit, same_source, expected):
+    from pullbackup.config import settings
+    monkeypatch.setattr(settings, "max_concurrent_runs", limit)
+    _no_start(monkeypatch)
+    clock.now = at(2026, 6, 1, 10, 0, 30)
+    s1, s2 = make_source(sqlite_engine, "one"), make_source(sqlite_engine, "two")
+    dest = tmp_path / "shared"
+    a = make_task(sqlite_engine, tmp_path, s1, 1, clock.now, cron="*/30 * * * *")
+    b = make_task(sqlite_engine, tmp_path, s2, 2, clock.now, cron=CRON_H)
+    _add_run(sqlite_engine, a, RunState.success, at(2026, 5, 31, 1), 400)
+    _add_run(sqlite_engine, b, RunState.success, at(2026, 6, 1, 9, 0, 5), 60)
+    with Session(sqlite_engine) as s:
+        for tid, seq in ((a, 0), (b, 1)):
+            t = s.get(Task, tid)
+            t.created_at, t.schedule_baseline_at = at(2026, 5, 1), at(2026, 6, 1, 9, 59)
+            if expected == "destination_busy":
+                t.local_path = str(dest)
+            s.add(t)
+            s.add(TaskDue(task_id=tid, due_at=at(2026, 6, 1, 10, 0), status=due.DUE, queue_seq=seq))
+        s.commit()
+    _dispatch()
+    row = _row(sqlite_engine, b)
+    assert row.wait_reason == expected and row.queue_grace_seconds == 600  # 1.5 x 400
+
+
+def test_a_blocker_that_is_itself_a_failed_retry_grants_no_allowance(sqlite_engine, tmp_path, clock):
+    peer, sib = _setup(sqlite_engine, tmp_path, clock)
+    with Session(sqlite_engine) as s:
+        s.add(TaskDue(task_id=peer, due_at=at(2026, 6, 1, 9, 30), status=due.DISPATCHED, attempts=2))
+        s.commit()
+    _dispatch()
+    row = _row(sqlite_engine, sib)
+    assert row.wait_reason == "source_busy" and row.queue_grace_seconds == 0

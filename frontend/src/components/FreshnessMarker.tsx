@@ -39,9 +39,13 @@ export function freshnessView(t: Task): FreshnessView | null {
     const text = budget && f.reason === "queued" ? "stale backup (queued past budget)" : "stale backup";
     return { kind: "stale", text, title: `No successful backup within its grace period: ${why}${until}. Kuma monitor is DOWN.` };
   }
-  return f.within_queue_budget
-    ? { kind: "delayed", text: "queued within budget", title: `Overdue, waiting for a busy source inside its frozen queue allowance: ${why}${until}.` }
-    : { kind: "delayed", text: "backup delayed", title: `A scheduled backup is overdue but inside its grace period: ${why}${until}.` };
+  if (f.within_queue_budget && f.reason === "queued") {
+    return { kind: "delayed", text: "queued within budget", title: `Overdue, queued behind other work (busy source, destination or capacity) inside its frozen queue allowance: ${why}${until}.` };
+  }
+  if (f.within_queue_budget && f.reason === "running") {
+    return { kind: "delayed", text: "running within budget", title: `Overdue, its run is in progress inside its frozen queue allowance: ${why}${until}.` };
+  }
+  return { kind: "delayed", text: "backup delayed", title: `A scheduled backup is overdue but inside its grace period: ${why}${until}.` };
 }
 
 export function FreshnessMarker({ task }: { task: Task }) {

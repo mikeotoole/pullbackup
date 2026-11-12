@@ -193,6 +193,7 @@ def project(
     due_coverage: str = "",
     queue_allowance_seconds: Optional[int] = None,
     queue_allowance_for: Optional[datetime] = None,
+    attempts: int = 0,
 ) -> Freshness:
     """The projection. Pure: every input is a value the caller read."""
     now = _aware(now)
@@ -231,6 +232,7 @@ def project(
     allowance = 0
     if (
         due_status in (due.DUE, due.DISPATCHED)
+        and not attempts  # a failed attempt forfeits the allowance for good
         and queue_allowance_seconds
         and queue_allowance_seconds > 0
         and queue_allowance_for is not None
@@ -328,4 +330,5 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         due_coverage="" if row is None else row.coverage,
         queue_allowance_seconds=None if row is None else row.queue_grace_seconds,
         queue_allowance_for=None if row is None else row.queue_grace_for,
+        attempts=0 if row is None else (row.attempts or 0),
     )
