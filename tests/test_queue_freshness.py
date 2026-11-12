@@ -403,3 +403,10 @@ def test_init_db_adds_the_queue_grace_columns_to_an_existing_taskdue_table(tmp_p
         cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(taskdue)").fetchall()}
         assert {"queue_grace_seconds", "queue_grace_for"} <= cols
         assert conn.exec_driver_sql("SELECT queue_grace_seconds, queue_grace_for FROM taskdue").one() == (0, None)
+
+
+def test_the_projection_re_caps_a_corrupt_oversized_persisted_allowance():
+    occ = at(2026, 6, 1, 10, 0)
+    f = q(CRON_H, at(2026, 6, 1, 20), 10 ** 7, occ, success=ok(at(2026, 6, 1, 9, 0, 5), 60))
+    assert f.queue_allowance_seconds == int(freshness.queue_allowance_cap(H)) == 900
+    assert f.state == "stale"
