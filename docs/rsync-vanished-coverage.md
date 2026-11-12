@@ -2,11 +2,11 @@
 
 ## Cause (file:line at ae673a3, before this change)
 
-* `runner.py` `_execute_run`: `run.state = success if exit_code == 0 else failed`, and
+* `runner.py:852` `run.state = success if exit_code == 0 else failed`, and `runner.py:876`
   `run.error_message = f"rsync exited {exit_code}"` for every nonzero code. Exit 24
   ("some files vanished before they could be transferred") was indistinguishable
   from a fatal transfer error.
-* `due.py` `apply_run_outcome`: every `failed` run that was not infrastructure or
+* `due.py:349-378` `apply_run_outcome` (at ae673a3): every `failed` run that was not infrastructure or
   permanent-config became `retry` (up to `MAX_AUTOMATIC_RETRIES`), i.e. a repeat of the
   whole multi-hour tree scan against a live source that keeps changing.
 

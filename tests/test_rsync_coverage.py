@@ -157,6 +157,64 @@ def test_missing_truncated_or_malformed_evidence_stays_a_failure(tmp_path, text)
     assert classify(tmp_path, text).coverage == ""
 
 
+DIAGNOSTICS = [
+    'rsync: [sender] send_files failed to open "/srv/x": Permission denied (13)',
+    "rsync: read errors mapping \"/srv/y\": Input/output error (5)",
+    "rsync: connection unexpectedly closed (0 bytes received so far) [sender]",
+    "ssh: connect to host h port 22: Connection refused",
+]
+
+# Every benign line shape the classifier accepts (one per grammar), as data.
+BENIGN_SHAPES = [PROGRESS.rstrip("\n")] + [l for l in STATS.splitlines()] + [
+    "Number of created files: 2 (reg: 1, dir: 1)",
+    "Number of deleted files: 0",
+    "Total file size: 5,000 bytes",
+    "Literal data: 12 bytes",
+    "Matched data: 0 bytes",
+    "File list size: 0",
+    "File list generation time: 0.001 seconds",
+    "File list transfer time: 0.000 seconds",
+    "Total bytes sent: 100",
+    "Total bytes received: 200",
+    "sending incremental file list",
+    "receiving incremental file list",
+    "      1.2K  45%   12.34MB/s    0:00:03 (xfr#7, ir-chk=7/10)",
+    "      1,234  45%   12.34MB/s    0:00:03",
+    WARN24,
+]
+
+
+@pytest.mark.parametrize("shape", BENIGN_SHAPES)
+def test_every_benign_shape_alone_is_accepted(tmp_path, shape):
+    # Guards the table below against being vacuous: these shapes are accepted.
+    r = classify(tmp_path, vlog(["/a"], extra=shape + "\n"))
+    assert r.coverage == "incomplete_vanished"
+
+
+@pytest.mark.parametrize("diag", DIAGNOSTICS)
+@pytest.mark.parametrize("shape", BENIGN_SHAPES)
+def test_a_benign_shape_with_an_appended_or_glued_diagnostic_is_a_failure(tmp_path, shape, diag):
+    for glued in (f"{shape} {diag}", f"{shape}{diag}", f"{shape} ({diag})", f"{diag} {shape}"):
+        assert classify(tmp_path, vlog(["/a"], extra=glued + "\n")).coverage == "", glued
+
+
+@pytest.mark.parametrize(
+    "garbage",
+    ["sent ", "sent", "total size is ", "Number of files:", "Number of files: x", "Total file size: 5",
+     "Literal data:", "File list size: ", "sending incremental file list now",
+     "      1,234  45%   12.34MB/s    0:00:03 (xfr#3, to-chk=7/10) trailing",
+     "      1,234  45%   12.34MB/s    0:00:03 (anything at all)"],
+)
+def test_prefix_only_or_loosely_shaped_lines_are_a_failure(tmp_path, garbage):
+    assert classify(tmp_path, vlog(["/a"], extra=garbage + "\n")).coverage == ""
+
+
+def test_an_empty_vanished_path_is_malformed_not_evidence(tmp_path):
+    assert classify(tmp_path, vlog([""])).coverage == ""
+    # an empty-path line is neither evidence nor benign: it poisons the whole log
+    assert classify(tmp_path, vlog(["", "/a"])).coverage == ""
+
+
 def test_a_missing_log_file_stays_a_failure(tmp_path):
     assert cov is not None
     assert cov.classify_rsync(24, tmp_path / "nope.log").coverage == ""

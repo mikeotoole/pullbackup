@@ -44,25 +44,36 @@ _WARNING = re.compile(
     rb"\(code 24\) at \S+ \[(?:generator|sender|receiver)=[0-9A-Za-z.\-]*\]"
 )
 _HEADER = re.compile(rb"# pullbackup run \d+ \([a-z]+\)|# args: [^\n]*")
-_PROGRESS = re.compile(rb"\s*[\d,.]+[KMGT]?\s+\d+%\s+\S+/s\s+\d+:\d\d:\d\d(?:\s+\(.*\))?")
-_STATS_PREFIXES = (
-    b"Number of files:",
-    b"Number of created files:",
-    b"Number of deleted files:",
-    b"Number of regular files transferred:",
-    b"Total file size:",
-    b"Total transferred file size:",
-    b"Literal data:",
-    b"Matched data:",
-    b"File list size:",
-    b"File list generation time:",
-    b"File list transfer time:",
-    b"Total bytes sent:",
-    b"Total bytes received:",
-    b"sent ",
-    b"total size is ",
-    b"sending incremental file list",
-    b"receiving incremental file list",
+_NUM = rb"[\d,.]+[KMGT]?"
+_COUNT = rb"[\d,]+"
+_PAREN = rb"(?: \([a-z]+: [\d,]+(?:, [a-z]+: [\d,]+)*\))?"
+_PROGRESS = re.compile(
+    rb"\s*" + _NUM + rb"\s+\d+%\s+\S+/s\s+\d+:\d\d:\d\d"
+    rb"(?:\s+\(xfr#\d+, (?:to|ir)-chk=\d+/\d+\))?\s*"
+)
+# Every accepted statistics line is matched in FULL (anchored grammar), never by
+# prefix, so a diagnostic appended to or glued after a benign line is rejected.
+_STATS = tuple(
+    re.compile(x)
+    for x in (
+        rb"Number of files: " + _COUNT + _PAREN,
+        rb"Number of created files: " + _COUNT + _PAREN,
+        rb"Number of deleted files: " + _COUNT + _PAREN,
+        rb"Number of regular files transferred: " + _COUNT,
+        rb"Total file size: " + _NUM + rb" bytes",
+        rb"Total transferred file size: " + _NUM + rb" bytes",
+        rb"Literal data: " + _NUM + rb" bytes",
+        rb"Matched data: " + _NUM + rb" bytes",
+        rb"File list size: " + _COUNT,
+        rb"File list generation time: [\d.,]+ seconds?",
+        rb"File list transfer time: [\d.,]+ seconds?",
+        rb"Total bytes sent: " + _NUM,
+        rb"Total bytes received: " + _NUM,
+        rb"sent " + _NUM + rb" bytes\s+received " + _NUM + rb" bytes\s+" + _NUM + rb" bytes/sec",
+        rb"total size is " + _NUM + rb"\s+speedup is [\d.,]+(?: \(DRY RUN\))?",
+        rb"sending incremental file list",
+        rb"receiving incremental file list",
+    )
 )
 
 
@@ -77,7 +88,7 @@ NO_CLAIM = Coverage()
 
 
 def _vanished_line(line: bytes) -> bool:
-    return line.startswith(_VANISHED_PREFIX) and line.endswith(b'"') and len(line) > len(_VANISHED_PREFIX)
+    return line.startswith(_VANISHED_PREFIX) and line.endswith(b'"') and len(line) > len(_VANISHED_PREFIX) + 1
 
 
 def _benign(line: bytes) -> bool:
@@ -89,7 +100,7 @@ def _benign(line: bytes) -> bool:
         return True
     if _PROGRESS.fullmatch(line):
         return True
-    return line.startswith(_STATS_PREFIXES)
+    return any(g.fullmatch(line) for g in _STATS)
 
 
 def _scan(path: Path) -> Optional[tuple[int, int]]:
