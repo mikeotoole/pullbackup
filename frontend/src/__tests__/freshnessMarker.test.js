@@ -62,6 +62,19 @@ describe("freshness marker", () => {
     expect(marks(mount([task({ freshness: fresh(state) })]))).toEqual([]);
   });
 
+  it("distinguishes queued-within-budget, stale-queued and plain delayed from the one projection", () => {
+    const q = (state, extra) => task({ freshness: { ...fresh(state, "queued"), deadline_at: "2026-11-01T04:00:00Z", ...extra } });
+    const a = freshnessView(q("delayed", { queue_allowance_seconds: 900, within_queue_budget: true }));
+    const b = freshnessView(q("stale", { queue_allowance_seconds: 900, within_queue_budget: false }));
+    const c = freshnessView(q("delayed", {}));
+    expect(a.text).toBe("queued within budget");
+    expect(a.title).toContain("15 min queue allowance");
+    expect(b).toMatchObject({ kind: "stale", text: "stale backup (queued past budget)" });
+    expect(c.text).toBe("backup delayed");
+    const host = mount([q("delayed", { queue_allowance_seconds: 900, within_queue_budget: true })]);
+    expect(host.textContent).toContain("queued within budget");
+  });
+
   it("stays quiet for an older server that sends no projection", () => {
     expect(marks(mount([task({ freshness: undefined })]))).toEqual([]);
     expect(freshnessView(task({ freshness: null }))).toBeNull();

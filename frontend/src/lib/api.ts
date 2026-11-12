@@ -87,6 +87,11 @@ export type Freshness = {
   last_success_run_id: number | null;
   last_success_started_at: string | null;
   last_success_at: string | null;
+  /** occurrence + grace, before any frozen queue allowance. */
+  base_deadline_at?: string | null;
+  queue_allowance_seconds?: number;
+  /** Past the base deadline but still inside the frozen queue allowance. */
+  within_queue_budget?: boolean;
 };
 
 export type Run = {

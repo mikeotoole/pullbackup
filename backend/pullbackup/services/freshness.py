@@ -21,6 +21,15 @@ The contract is documented in docs/freshness.md. In one paragraph:
   durations (half a cycle when there is no history), never more than half a
   cycle. Both are bounded, so grace stays below a whole cycle for every cycle
   of an hour or more: a missed daily or weekly obligation cannot hide.
+* QUEUE ALLOWANCE. A legitimately queued obligation (same-source /
+  destination / global-capacity wait behind a healthy peer) may carry ONE
+  finite, frozen extra allowance: the dispatcher computes it once per
+  occurrence from the blocker's successful-duration history and persists it
+  on the due row (`queue_grace_seconds` for `queue_grace_for`). It is capped
+  per cadence (`queue_allowance_cap`), applies only while the row is `due` or
+  `dispatched` with no failed attempt, and no projection, tick, retry,
+  heartbeat or restart can move it. The deadline is
+  `occurrence + grace + allowance`; stale beyond it. Never renews a success.
 * Before the deadline an owed backup is `delayed`; after it, `stale`. Only
   `stale` is a Kuma DOWN. Attempts, retries, queue state and active runs
   choose the human-readable REASON; none of them moves the deadline or renews
@@ -58,6 +67,12 @@ DURATION_SAMPLES = 10
 # Added to the Kuma backstop so a 25-hour DST day cannot expire the monitor
 # before the projection (which walks real occurrences) has spoken.
 KUMA_DST_MARGIN_SECONDS = 3600
+# Queue allowance: per blocker 1.5 x its longest recent success (floor below),
+# summed over blockers, never more than a quarter cycle nor 6 h. With the
+# existing grace this keeps the worst deadline below one whole cycle (>= 1 h).
+QUEUE_CAP_FRACTION = 0.25
+QUEUE_CAP_CEILING_SECONDS = 6 * 3600
+QUEUE_FLOOR_SECONDS = 300
 
 # due.py status -> why the backup is still owed. Every production status has a
 # row (tests derive the set from due.py).
@@ -95,6 +110,12 @@ class Freshness:
     last_success_run_id: Optional[int] = None
     last_success_started_at: Optional[datetime] = None
     last_success_at: Optional[datetime] = None
+    # Queue-aware audit fields. base_deadline_at = occurrence + grace (no
+    # allowance); deadline_at adds the frozen allowance. within_queue_budget:
+    # the base deadline has passed but the frozen allowance still covers now.
+    base_deadline_at: Optional[datetime] = None
+    queue_allowance_seconds: int = 0
+    within_queue_budget: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -106,6 +127,9 @@ class Freshness:
             "last_success_run_id": self.last_success_run_id,
             "last_success_started_at": self.last_success_started_at,
             "last_success_at": self.last_success_at,
+            "base_deadline_at": self.base_deadline_at,
+            "queue_allowance_seconds": self.queue_allowance_seconds,
+            "within_queue_budget": self.within_queue_budget,
         }
 
 
@@ -121,6 +145,25 @@ def grace_seconds(gap_seconds: float, durations: Iterable[float] = ()) -> int:
     return int(_slack(gap_seconds) + allowance)
 
 
+def queue_allowance_cap(gap_seconds: float) -> float:
+    return min(gap_seconds * QUEUE_CAP_FRACTION, QUEUE_CAP_CEILING_SECONDS)
+
+
+def queue_allowance_seconds(gap_seconds: float, blockers: Iterable[Iterable[float]]) -> int:
+    """Finite allowance for a wait behind `blockers` (each: its success durations).
+
+    A blocker with no positive duration evidence grants nothing, so an
+    unproven or never-finishing peer cannot buy time.
+    """
+    cap = queue_allowance_cap(gap_seconds)
+    total = 0.0
+    for durations in blockers:
+        samples = [d for d in durations if d and d > 0]
+        if samples:
+            total += max(ALLOWANCE_MULTIPLIER * max(samples), min(QUEUE_FLOOR_SECONDS, cap))
+    return int(min(total, cap))
+
+
 def kuma_expiry_seconds(cron: str) -> int:
     """Kuma push-monitor interval: the backstop, never tighter than the projection.
 
@@ -129,7 +172,7 @@ def kuma_expiry_seconds(cron: str) -> int:
     longer than the last one, or a 25-hour day, expired the monitor.
     """
     gap = cadence.cadence_seconds(cron)
-    return int(gap + _slack(gap) + gap / 2 + KUMA_DST_MARGIN_SECONDS)
+    return int(gap + _slack(gap) + gap / 2 + queue_allowance_cap(gap) + KUMA_DST_MARGIN_SECONDS)
 
 
 def _aware(value):
@@ -148,6 +191,8 @@ def project(
     active_run: bool = False,
     latest_attempt: Optional[tuple] = None,
     due_coverage: str = "",
+    queue_allowance_seconds: Optional[int] = None,
+    queue_allowance_for: Optional[datetime] = None,
 ) -> Freshness:
     """The projection. Pure: every input is a value the caller read."""
     now = _aware(now)
@@ -182,7 +227,22 @@ def project(
     # sizing grace from that hour would flap a perfectly healthy daily task.
     spacing = (following - first).total_seconds() if following is not None else 0
     gap = max(spacing, cadence.cadence_seconds(cron))
-    deadline = first + timedelta(seconds=grace_seconds(gap, success_durations))
+    base_deadline = first + timedelta(seconds=grace_seconds(gap, success_durations))
+    allowance = 0
+    if (
+        due_status in (due.DUE, due.DISPATCHED)
+        and queue_allowance_seconds
+        and queue_allowance_seconds > 0
+        and queue_allowance_for is not None
+        and abs((_aware(queue_allowance_for) - first).total_seconds()) <= due.TICK_EARLY_TOLERANCE.total_seconds()
+    ):
+        allowance = int(min(queue_allowance_seconds, queue_allowance_cap(gap)))
+    deadline = base_deadline + timedelta(seconds=allowance)
+    audit = dict(
+        base_deadline_at=base_deadline,
+        queue_allowance_seconds=allowance,
+        within_queue_budget=bool(allowance) and base_deadline < now <= deadline,
+    )
     reason = _owed_reason(
         first, due_status, active_run, latest_attempt,
         default="never_succeeded" if last_success is None else "missed",
@@ -191,8 +251,8 @@ def project(
     if now <= deadline:
         if reason in ("never_succeeded", "missed"):
             reason = "awaiting_start"
-        return Freshness(DELAYED, reason, KUMA_STATUS[DELAYED], first, deadline, **identity)
-    return Freshness(STALE, reason, KUMA_STATUS[STALE], first, deadline, **identity)
+        return Freshness(DELAYED, reason, KUMA_STATUS[DELAYED], first, deadline, **identity, **audit)
+    return Freshness(STALE, reason, KUMA_STATUS[STALE], first, deadline, **identity, **audit)
 
 
 def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default, due_coverage="") -> str:
@@ -217,6 +277,17 @@ def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default,
 
 
 # ------------------------------------------------------------------ loader
+
+
+def success_durations(session: Session, task_id: int) -> list:
+    """Durations (s) of the task's last DURATION_SAMPLES successful runs."""
+    runs = session.exec(
+        select(Run)
+        .where(Run.task_id == task_id, Run.state == RunState.success)
+        .order_by(Run.finished_at.desc())
+        .limit(DURATION_SAMPLES)
+    ).all()
+    return [(_aware(r.finished_at or r.started_at) - _aware(r.started_at)).total_seconds() for r in runs]
 
 
 def project_task(session: Session, task: Task, now: Optional[datetime] = None) -> Freshness:
@@ -255,4 +326,6 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         active_run=active,
         latest_attempt=None if attempt is None else (attempt.state, _aware(attempt.started_at)),
         due_coverage="" if row is None else row.coverage,
+        queue_allowance_seconds=None if row is None else row.queue_grace_seconds,
+        queue_allowance_for=None if row is None else row.queue_grace_for,
     )

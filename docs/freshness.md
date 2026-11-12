@@ -60,6 +60,37 @@ weekly with 1 h runs 3 h 30 min. A missed daily backup is therefore `stale` at
 most ~14 h after its time and usually ~3.5 h; a missed weekly one ~3.5 h, never
 "a day late". The 2 h slack ceiling also absorbs a one-hour DST shift.
 
+### Queue allowance (bounded, frozen, queue-aware)
+
+A short task can be legitimately held behind a healthy longer peer (the
+dispatcher serialises per source, per containing destination, and at global
+capacity). To avoid a DOWN from healthy queueing alone, the deadline is
+`occurrence + grace + allowance`, where the allowance is:
+
+* computed ONCE per occurrence by the dispatcher (`dispatcher._freeze_queue_allowance`)
+  the first time a first-attempt `due` row is held for `source_busy`,
+  `destination_busy` or `capacity`, and persisted on the due row
+  (`queue_grace_seconds`, `queue_grace_for` = the occurrence). Later passes,
+  ticks, coalesced follow-ups, projections and restarts read it and never
+  recompute it for the same occurrence; a new occurrence gets its own.
+* `sum over blocking tasks of max(1.5 x longest of its last 10 successful durations, 5 min)`
+  (for capacity only the cheapest single blocker, the soonest-free slot), capped at
+  `min(25 % of the cadence, 6 h)` (`freshness.queue_allowance_cap`): hourly 15 min,
+  daily 6 h, weekly/monthly 6 h. A blocker with no success history grants 0, and
+  `task_active` (the task's own previous run) never qualifies: that is a long run.
+* applied only while the row is `due` or `dispatched` with no failed attempt. A `retry`,
+  `exhausted` or `blocked` row, an allowance frozen for another occurrence, or none at all
+  gets 0 (failed-retry churn and indefinite congestion do not buy time).
+
+Worst case: `slack + min(1.5 x longest, cycle/2) + queue cap`, below one cycle for
+every cycle >= 1 h, so a missed daily/weekly debt is `stale` within that bound
+(daily <= 20 h after its time in the worst case, usually ~3.5 h). Queueing never
+renews `last_success_*` and never yields `fresh`/UP; only a qualifying success does.
+The projection additionally reports `base_deadline_at`, `queue_allowance_seconds` and
+`within_queue_budget` (base deadline passed, allowance still covering now), so API, UI
+(`queued within budget` vs `stale backup (queued past budget)` vs `backup delayed`)
+and Kuma message come from the same values. Kuma's dead-man expiry includes the cap.
+
 **States** (`freshness.STATES`):
 
 | state | meaning | Kuma push |

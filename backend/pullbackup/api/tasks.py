@@ -147,6 +147,9 @@ class FreshnessOut(BaseModel):
     last_success_run_id: Optional[int] = None
     last_success_started_at: Optional[datetime] = None
     last_success_at: Optional[datetime] = None
+    base_deadline_at: Optional[datetime] = None
+    queue_allowance_seconds: int = 0
+    within_queue_budget: bool = False
 
 
 TaskOut.model_rebuild()

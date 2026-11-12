@@ -42,6 +42,8 @@ def _ensure_columns() -> None:
             # one tier and fall back to due_at order, exactly as before.
             ("queue_seq", "INTEGER NOT NULL DEFAULT 0"),
             ("coverage", "VARCHAR NOT NULL DEFAULT ''"),
+            ("queue_grace_seconds", "INTEGER NOT NULL DEFAULT 0"),
+            ("queue_grace_for", "DATETIME"),
         ],
         "run": [
             ("coverage", "VARCHAR NOT NULL DEFAULT ''"),

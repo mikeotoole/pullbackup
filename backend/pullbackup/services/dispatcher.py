@@ -41,7 +41,7 @@ from sqlmodel import Session, select
 from ..config import settings
 
 from ..models import Run, RunState, Source, Task, TaskDue
-from . import due, fs, runner
+from . import cadence, due, freshness, fs, runner
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,50 @@ def _dest_key(task: Task):
     return runner._destination_key(task)
 
 
+def _freeze_queue_allowance(session, row, task, reason, active, dests_by_task) -> None:
+    """Freeze ONE finite freshness allowance for this occurrence (see freshness.py).
+
+    Only for a first-attempt `due` row held by a legitimate wait on ACTIVE
+    work (peer on the same source, a containing destination, or global
+    capacity). Written once per occurrence: an existing value for the same
+    occurrence is never recomputed, so ticks, passes and restarts cannot
+    extend it. A blocker without success history grants nothing.
+    """
+    if row.status != due.DUE or row.attempts > 0:
+        return
+    if reason not in ("source_busy", "destination_busy", "capacity"):
+        return
+    occurrence = due.aware(row.due_at)
+    frozen = due.aware(row.queue_grace_for)
+    if frozen is not None and abs((frozen - occurrence).total_seconds()) <= due.TICK_EARLY_TOLERANCE.total_seconds():
+        return
+    blockers: list[int] = []
+    try:
+        key = _dest_key(task)
+    except Exception:
+        key = None
+    for run in active:
+        other = session.get(Task, run.task_id)
+        if other is None:
+            continue
+        if reason == "source_busy" and other.source_id == task.source_id:
+            blockers.append(other.id)
+        elif reason == "destination_busy" and key is not None and other.id in dests_by_task \
+                and runner._conflicts(key, dests_by_task[other.id]):
+            blockers.append(other.id)
+        elif reason == "capacity":
+            blockers.append(other.id)
+    histories = [freshness.success_durations(session, tid) for tid in dict.fromkeys(blockers)]
+    if reason == "capacity" and histories:
+        # Predicted wait = the soonest-free slot: the cheapest blocker alone.
+        gap = cadence.cadence_seconds(task.cron)
+        histories = [min(histories, key=lambda h: freshness.queue_allowance_seconds(gap, [h]))]
+    gap = cadence.cadence_seconds(task.cron)
+    row.queue_grace_seconds = freshness.queue_allowance_seconds(gap, histories)
+    row.queue_grace_for = occurrence
+    session.add(row)
+
+
 async def dispatch_due() -> list[int]:
     """Start every due obligation that can start now. Returns started run ids."""
     started: list[int] = []
@@ -95,6 +139,15 @@ async def dispatch_due() -> list[int]:
                     dests.append(_dest_key(task))
                 except Exception:
                     log.warning("active run %s has no destination key", run.id)
+            dests_by_task: dict[int, tuple[str, ...]] = {}
+            for run in active:
+                owner = session.get(Task, run.task_id)
+                if owner is None:
+                    continue
+                try:
+                    dests_by_task[owner.id] = _dest_key(owner)
+                except Exception:
+                    pass
             count = len(active)
             limit = settings.max_concurrent_runs
 
@@ -152,6 +205,7 @@ async def dispatch_due() -> list[int]:
                     claimed_sources.add(task.source_id)
                     if key is not None:
                         claimed_dests.append(key)
+                    _freeze_queue_allowance(session, row, task, reason, active, dests_by_task)
                     if row.wait_reason != reason:
                         row.wait_reason = reason
                         row.updated_at = now

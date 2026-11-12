@@ -152,3 +152,9 @@ class TaskDue(SQLModel, table=True):
     # finished incomplete (rsync_coverage.INCOMPLETE_VANISHED): unpaid coverage
     # debt that is not retried automatically. "" for every other row.
     coverage: str = ""
+    # FROZEN queue-aware freshness allowance (services/freshness.py): written by
+    # the dispatcher at most once per occurrence (`queue_grace_for`) when the
+    # row is first held for a legitimate source/destination/capacity wait.
+    # Nothing re-writes it for the same occurrence.
+    queue_grace_seconds: int = 0
+    queue_grace_for: Optional[datetime] = None

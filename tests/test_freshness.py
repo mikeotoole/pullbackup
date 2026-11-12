@@ -465,6 +465,6 @@ def test_enable_edit_moves_the_epoch_too(sqlite_engine, tmp_path, clock):
 
 
 def test_kuma_expiry_is_cadence_plus_the_largest_grace_plus_the_dst_margin():
-    # daily: 24h + 2h slack + 12h allowance cap + 1h DST margin
-    assert freshness.kuma_expiry_seconds("0 3 * * *") == D + 7200 + 12 * H + H
+    # daily: 24h + 2h slack + 12h allowance cap + 6h queue cap + 1h DST margin
+    assert freshness.kuma_expiry_seconds("0 3 * * *") == D + 7200 + 12 * H + 6 * H + H
     assert freshness.kuma_expiry_seconds("garbage") == freshness.kuma_expiry_seconds("0 * * * *")
