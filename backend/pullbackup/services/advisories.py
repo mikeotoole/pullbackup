@@ -74,9 +74,6 @@ class Advisory:
         }
 
 
-_KEPT = " The setting is unchanged; this is shown so the effect is not a surprise."
-
-
 class _NoFd:
     """Stands in for the pinned destination: lint never opens or creates one."""
 
@@ -139,7 +136,7 @@ def _settings(task: Task, source: Optional[Source]) -> list:
             "argv_unverifiable", "info",
             "The command this task would run could not be built from its current settings, so "
             "flag-level findings (force-delete, link and time coverage) are NOT assessed. "
-            "Editing the task will show the error." + _KEPT,
+            "Editing the task will show the error.",
             {"task_type": "syncoid" if task.task_type == "syncoid" else "rsync"},
         ))
     elif task.task_type == "syncoid":
@@ -150,7 +147,7 @@ def _settings(task: Task, source: Optional[Source]) -> list:
                 "syncoid_force_delete", "warning",
                 "syncoid is run with --force-delete. The option labelled \"force full\" is passed to syncoid as "
                 "--force-delete: a diverged or pre-existing destination dataset can be destroyed and recreated "
-                "from a full send, on every run while it stays set, not once." + _KEPT,
+                "from a full send, on every run while it stays set, not once.",
                 {"via": "+".join(via) or "unknown"},
             ))
     else:
@@ -160,36 +157,35 @@ def _settings(task: Task, source: Optional[Source]) -> list:
                 "rsync_times_not_preserved", "warning",
                 "Modification times are not preserved (no -t / -a in the command). Without them rsync cannot "
                 "tell an unchanged file from a changed one by time and size, so files can be re-copied on "
-                "every run." + _KEPT, {}))
+                "every run.", {}))
         if not ({"l", "L"} & flags):
             out.append(Advisory(
                 "rsync_links_not_copied", "warning",
                 "Symbolic links are not copied (no -l / -a in the command): they are skipped, so a restore "
-                "will not contain them." + _KEPT, {}))
+                "will not contain them.", {}))
         if not ({"r", "d"} & flags):
             out.append(Advisory(
                 "rsync_directories_not_copied", "warning",
                 "Subdirectories are not copied (no -r / -a in the command): only the top level is "
-                "transferred." + _KEPT, {}))
+                "transferred.", {}))
 
     scope = runner.prune_scope(task)
     if task.prune_keep_hourly and scope is None:
         out.append(Advisory(
             "retention_ignored", "warning",
             "The hourly snapshot retention count has no effect on this task: snapshot pruning does not run "
-            "for it (it runs only for ZFS replication tasks)." + _KEPT, {"keep": int(task.prune_keep_hourly)}))
+            "for it (it runs only for ZFS replication tasks).", {"keep": int(task.prune_keep_hourly)}))
     elif scope is not None:
         if task.syncoid_recursive and not scope.covers_descendants:
             out.append(Advisory(
                 "retention_descendants_not_pruned", "warning",
                 "This task replicates child datasets, but retention prunes only the root destination "
-                "dataset. Child dataset snapshots are never pruned by this setting." + _KEPT,
+                "dataset. Child dataset snapshots are never pruned by this setting.",
                 {"keep": scope.keep}))
         out.append(Advisory(
             "retention_other_families_not_pruned", "warning",
             f"Retention prunes only snapshots named {runner.PRUNE_FAMILY_PREFIX}* (the hourly family). "
-            "Every other snapshot family, including ones syncoid creates itself, is kept indefinitely."
-            + _KEPT,
+            "Every other snapshot family, including ones syncoid creates itself, is kept indefinitely.",
             {"keep": scope.keep, "creates_sync_snapshots": not task.syncoid_no_sync_snap}))
     return out
 
@@ -203,7 +199,7 @@ def _schedule_and_demand(session: Session, task: Task, now: Optional[datetime]) 
     if due._trigger(task.cron) is None:
         out.append(Advisory(
             "schedule_invalid", "warning",
-            "The cron expression is not valid for the scheduler, so this task will never fire." + _KEPT, {}))
+            "The cron expression is not valid for the scheduler, so this task will never fire.", {}))
         return out
     fields = task.cron.split()
     if len(fields) == 5 and fields[2] not in ("*", "?") and fields[4] not in ("*", "?"):
@@ -212,7 +208,7 @@ def _schedule_and_demand(session: Session, task: Task, now: Optional[datetime]) 
             "schedule_dom_and_dow", "warning",
             "Both day-of-month and day-of-week are restricted. This scheduler fires only when BOTH match "
             "(classic cron fires when EITHER does), so the task runs far less often than a cron reader "
-            "expects." + _KEPT,
+            "expects.",
             {"next_effective_at": None if nxt is None else nxt.isoformat()}))
 
     peers = [
@@ -225,7 +221,7 @@ def _schedule_and_demand(session: Session, task: Task, now: Optional[datetime]) 
             "schedule_same_slot_same_source", "info",
             f"{len(same)} other enabled task(s) on this source share this exact schedule. Runs on one "
             "source are serialized, so they queue behind each other. Staggering their start times does not "
-            "guarantee more throughput: it only changes who waits." + _KEPT,
+            "guarantee more throughput: it only changes who waits.",
             {"peer_count": len(same)}))
 
     durations = freshness.success_durations(session, task.id)
@@ -235,12 +231,12 @@ def _schedule_and_demand(session: Session, task: Task, now: Optional[datetime]) 
         out.append(Advisory(
             "demand_history_unknown", "info",
             "No successful run is recorded for this task, so its service time cannot be compared with its "
-            "cadence. This is unknown, not a pass." + _KEPT, {"samples": 0}))
+            "cadence. This is unknown, not a pass.", {"samples": 0}))
     elif max(samples) >= gap:
         out.append(Advisory(
             "cadence_shorter_than_service", "warning",
             "The longest of this task's recent successful runs took at least as long as its schedule "
-            "interval, so runs overlap their next due time and the backlog cannot clear." + _KEPT,
+            "interval, so runs overlap their next due time and the backlog cannot clear.",
             {"longest_success_seconds": int(max(samples)), "cadence_seconds": int(gap), "samples": len(samples)}))
 
     with_history, without, demand = 0, 0, 0.0
@@ -256,7 +252,7 @@ def _schedule_and_demand(session: Session, task: Task, now: Optional[datetime]) 
             "source_demand_exceeds_cycle", "warning",
             "On this source the longest recent successful runs of its enabled tasks add up to more than one "
             "cycle of their schedules. Runs on a source are serialized, so some will queue; staggering "
-            "their start times does not guarantee throughput." + _KEPT,
+            "their start times does not guarantee throughput.",
             {"demand_percent": int(demand * 100), "tasks_with_history": with_history,
              "tasks_without_history": without}))
     return out

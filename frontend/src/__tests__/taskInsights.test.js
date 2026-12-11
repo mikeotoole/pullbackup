@@ -230,6 +230,7 @@ describe("monitoring: intentional pause is not a fault", () => {
     for (const el of p) {
       expect(el.getAttribute("data-monitoring-state")).toBe("paused");
       expect(text(el)).toContain(MONITOR_STATE_LABELS.paused);
+      expect(text(el)).toContain("task disabled"); // visible, not a tooltip
       expect(el.className).not.toContain("text-danger");
     }
     const hf = mount([clone(faulty)]);
@@ -239,6 +240,8 @@ describe("monitoring: intentional pause is not a fault", () => {
       expect(el.getAttribute("data-monitoring-state")).toBe("fault");
       expect(text(el)).toContain(MONITOR_STATE_LABELS.fault);
       expect(el.className).toContain("text-danger");
+      // the first cause is VISIBLE text (touch screens have no hover); the title lists all
+      expect(text(el)).toContain(faulty.monitoring.faults[0].error ?? faulty.monitoring.faults[0].kind);
       for (const fault of faulty.monitoring.faults) expect(el.getAttribute("title")).toContain(fault.error ?? fault.kind);
     }
     for (const state of ["active", "not_configured"]) {

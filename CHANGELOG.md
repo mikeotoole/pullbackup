@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Read-only **task insights** on every task (`advisories`, `queue_blocker`,
+  `monitoring` in `GET /api/tasks`, shown on the task list): warnings derived
+  from the real effective argv and prune policy (the "force full" option is
+  `--force-delete`; retention prunes only the root dataset's hourly family;
+  missing rsync time/link/directory flags; cadence versus observed run time),
+  the run or queued task holding a queued backup with its elapsed time, failure
+  state and last complete backup, and intentional monitor pause shown apart from
+  a delivery fault. Nothing is changed or overridden and freshness semantics are
+  untouched. See `docs/task-insights.md`.
+
 - A read-only, deterministic snapshot-retention **planner**
   (`pullbackup.services.retention`): explicit named snapshot families, UTC
   hourly/daily/weekly windows, recursive descendants, and default-deny

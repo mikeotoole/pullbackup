@@ -8,7 +8,7 @@
           "evidence": {
             "via": "syncoid_force_full"
           },
-          "message": "syncoid is run with --force-delete. The option labelled \"force full\" is passed to syncoid as --force-delete: a diverged or pre-existing destination dataset can be destroyed and recreated from a full send, on every run while it stays set, not once. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "syncoid is run with --force-delete. The option labelled \"force full\" is passed to syncoid as --force-delete: a diverged or pre-existing destination dataset can be destroyed and recreated from a full send, on every run while it stays set, not once.",
           "preserved": true,
           "severity": "warning"
         },
@@ -17,7 +17,7 @@
           "evidence": {
             "keep": 2
           },
-          "message": "This task replicates child datasets, but retention prunes only the root destination dataset. Child dataset snapshots are never pruned by this setting. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "This task replicates child datasets, but retention prunes only the root destination dataset. Child dataset snapshots are never pruned by this setting.",
           "preserved": true,
           "severity": "warning"
         },
@@ -27,7 +27,7 @@
             "creates_sync_snapshots": false,
             "keep": 2
           },
-          "message": "Retention prunes only snapshots named zfs-auto-snap_hourly-* (the hourly family). Every other snapshot family, including ones syncoid creates itself, is kept indefinitely. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "Retention prunes only snapshots named zfs-auto-snap_hourly-* (the hourly family). Every other snapshot family, including ones syncoid creates itself, is kept indefinitely.",
           "preserved": true,
           "severity": "warning"
         },
@@ -36,7 +36,7 @@
           "evidence": {
             "peer_count": 1
           },
-          "message": "1 other enabled task(s) on this source share this exact schedule. Runs on one source are serialized, so they queue behind each other. Staggering their start times does not guarantee more throughput: it only changes who waits. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "1 other enabled task(s) on this source share this exact schedule. Runs on one source are serialized, so they queue behind each other. Staggering their start times does not guarantee more throughput: it only changes who waits.",
           "preserved": true,
           "severity": "info"
         },
@@ -45,7 +45,7 @@
           "evidence": {
             "samples": 0
           },
-          "message": "No successful run is recorded for this task, so its service time cannot be compared with its cadence. This is unknown, not a pass. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "No successful run is recorded for this task, so its service time cannot be compared with its cadence. This is unknown, not a pass.",
           "preserved": true,
           "severity": "info"
         }
@@ -132,14 +132,14 @@
         {
           "code": "rsync_times_not_preserved",
           "evidence": {},
-          "message": "Modification times are not preserved (no -t / -a in the command). Without them rsync cannot tell an unchanged file from a changed one by time and size, so files can be re-copied on every run. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "Modification times are not preserved (no -t / -a in the command). Without them rsync cannot tell an unchanged file from a changed one by time and size, so files can be re-copied on every run.",
           "preserved": true,
           "severity": "warning"
         },
         {
           "code": "rsync_links_not_copied",
           "evidence": {},
-          "message": "Symbolic links are not copied (no -l / -a in the command): they are skipped, so a restore will not contain them. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "Symbolic links are not copied (no -l / -a in the command): they are skipped, so a restore will not contain them.",
           "preserved": true,
           "severity": "warning"
         },
@@ -148,7 +148,7 @@
           "evidence": {
             "peer_count": 1
           },
-          "message": "1 other enabled task(s) on this source share this exact schedule. Runs on one source are serialized, so they queue behind each other. Staggering their start times does not guarantee more throughput: it only changes who waits. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "1 other enabled task(s) on this source share this exact schedule. Runs on one source are serialized, so they queue behind each other. Staggering their start times does not guarantee more throughput: it only changes who waits.",
           "preserved": true,
           "severity": "info"
         },
@@ -159,7 +159,7 @@
             "longest_success_seconds": 2400,
             "samples": 1
           },
-          "message": "The longest of this task's recent successful runs took at least as long as its schedule interval, so runs overlap their next due time and the backlog cannot clear. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "message": "The longest of this task's recent successful runs took at least as long as its schedule interval, so runs overlap their next due time and the backlog cannot clear.",
           "preserved": true,
           "severity": "warning"
         }
@@ -203,7 +203,7 @@
       "last_run_id": 3,
       "last_run_state": "failed",
       "last_success_at": "2026-10-31T12:40:30Z",
-      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2075/test_frontend_fixture_is_the_r0/local-2",
+      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2076/test_frontend_fixture_is_the_r0/local-2",
       "missed_schedule": true,
       "monitoring": {
         "faults": [],
@@ -305,7 +305,7 @@
       "last_run_id": null,
       "last_run_state": null,
       "last_success_at": null,
-      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2075/test_frontend_fixture_is_the_r0/local-9",
+      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2076/test_frontend_fixture_is_the_r0/local-9",
       "missed_schedule": false,
       "monitoring": {
         "faults": [],

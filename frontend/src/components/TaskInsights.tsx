@@ -153,12 +153,15 @@ export function monitoringView(t: Task): MonitoringView | null {
   if (!m || m.state === "active" || m.state === "not_configured") return null;
   const label = MONITOR_STATE_LABELS[m.state] ?? m.state;
   if (m.state === "paused") {
-    return { state: m.state, text: label, bad: false, title: "monitoring is paused on purpose because this task is disabled; nothing is failing" };
+    return { state: m.state, text: `${label} · task disabled`, bad: false, title: "monitoring is paused on purpose because this task is disabled; nothing is failing" };
   }
   const faults = m.faults.map((f) => `${f.kind}${f.error ? `: ${f.error}` : ""}${f.attempts ? ` (${f.attempts} attempts)` : ""}`);
+  // The cause is visible text, not only a tooltip: touch screens have no hover.
+  const first = faults[0] ?? "unrecognized fault";
+  const more = faults.length > 1 ? ` (+${faults.length - 1} more)` : "";
   return {
     state: m.state,
-    text: m.intentional_pause ? `${label} · also paused` : label,
+    text: `${label}${m.intentional_pause ? " · also paused" : ""} · ${first}${more}`,
     bad: true,
     title: `${faults.join("; ") || "unrecognized fault"}. A fault is reported even while the task is paused.`,
   };
@@ -200,7 +203,7 @@ export function AdvisoryList({ task }: { task: Task }) {
   if (views.length === 0) return null;
   return (
     <details data-advisories={views.length} className="text-xs text-muted max-w-prose">
-      <summary className="cursor-pointer rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+      <summary className="cursor-pointer list-item py-3.5 sm:py-0 rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
         {advisorySummary(views)}
       </summary>
       <ul className="mt-1 space-y-1.5 list-none pl-0">

@@ -128,8 +128,8 @@ class TestForceDelete:
         src = make_source(sqlite_engine)
         tid = syncoid(sqlite_engine, tmp_path, src, 1, clock, syncoid_force_full=True)
         a = next(a for a in lint(sqlite_engine, tid) if a.code == "syncoid_force_delete")
-        assert "--force-delete" in a.message and "unchanged" in a.message
-        assert a.preserved is True
+        assert "--force-delete" in a.message and "force full" in a.message
+        assert a.preserved is True  # explained, never overridden; held for every code below
 
 
 class TestRetention:
