@@ -77,6 +77,51 @@ export type Task = {
   freshness?: Freshness | null;
   /** Open receive-capacity circuit blocking this task, if any. */
   capacity?: CapacityBlock | null;
+  /** Read-only settings lint (server: services/advisories.py). Settings are never changed by it. */
+  advisories?: Advisory[];
+  /** Who holds this task's queued backup (server: services/queue_blocker.py). */
+  queue_blocker?: QueueBlocker | null;
+  /** Kuma monitoring state: intentional pause vs delivery fault (server: services/monitoring.py). */
+  monitoring?: Monitoring | null;
+};
+
+export type Advisory = {
+  code: string;
+  severity: string;
+  message: string;
+  evidence: Record<string, string | number | boolean | null>;
+  /** Always true from this server: the setting is explained, never overridden. */
+  preserved: boolean;
+};
+
+export type BlockerOwner = {
+  task_id: number;
+  task_name: string;
+  run_id: number | null;
+  run_state: string | null;
+  started_at: string | null;
+  /** null = unknown (e.g. a queued owner that is not running, or an untrustworthy clock). */
+  elapsed_seconds: number | null;
+  typical_max_seconds: number | null;
+  over_typical: boolean | null;
+  failure_state: { due_status: string; attempts: number; last_failure_cause: string | null } | null;
+  capacity_state: { reason: string; limiting_dataset: string } | null;
+};
+
+export type QueueBlocker = {
+  kind: string;
+  wait_reason: string;
+  queued_for_seconds: number;
+  owners: BlockerOwner[];
+  owner_count: number;
+  circuit: { reason: string; limiting_dataset: string; available_bytes: number | null; required_bytes: number; next_check_at: string } | null;
+  recovery_point: { state: string; run_id: number | null; finished_at: string | null; age_seconds: number | null };
+};
+
+export type Monitoring = {
+  state: string;
+  intentional_pause: boolean;
+  faults: { kind: string; error: string | null; attempts: number; at: string | null }[];
 };
 
 /** Open receive-capacity circuit (server: services/capacity.py). */

@@ -11,6 +11,7 @@ import { StatusPill } from "../components/StatusPill";
 import { MissedScheduleFlag } from "../components/MissedScheduleFlag";
 import { DueMarker, LastSuccess, dueView } from "../components/DueMarker";
 import { FreshnessMarker, freshnessView } from "../components/FreshnessMarker";
+import { AdvisoryList, MonitoringMarker, QueueBlockerNote, advisoryViews, monitoringView } from "../components/TaskInsights";
 import { Toggle } from "../components/Toggle";
 import { BellIcon, CloneIcon, HistoryIcon, PencilIcon, PlayIcon, StopIcon, TrashIcon } from "../components/icons";
 
@@ -208,6 +209,9 @@ export function TasksList() {
                     <MissedScheduleFlag missed={t.missed_schedule} />
                     <FreshnessMarker task={t} />
                     <DueMarker task={t} />
+                    <QueueBlockerNote task={t} />
+                    <MonitoringMarker task={t} />
+                    <AdvisoryList task={t} />
                   </div>
                 </td>
                 <td className="px-4 py-3 text-muted text-xs">
@@ -294,6 +298,17 @@ export function TasksList() {
             {dueView(t) && (
               <div>
                 <DueMarker task={t} />
+              </div>
+            )}
+
+            {/* Read-only explanations: who holds a queued backup, monitor
+                state, and what the settings really do. Full width so the
+                wording is never clipped by the two-column grid above. */}
+            {(t.queue_blocker || monitoringView(t) || advisoryViews(t).length > 0) && (
+              <div className="space-y-2">
+                <QueueBlockerNote task={t} />
+                <MonitoringMarker task={t} />
+                <AdvisoryList task={t} />
               </div>
             )}
 

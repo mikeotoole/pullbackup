@@ -357,6 +357,8 @@ def seeded_everything(engine, tmp_path, clock):
     b = make_task(engine, tmp_path, src, 2, clock.now, archive=False, times=False, aux_args=f"--password-file=/etc/{SECRET}",
                   cron="*/30 * * * *")
     active(engine, a, clock.now - timedelta(hours=3))
+    owe(engine, a, clock, status=due.DISPATCHED, attempts=2)
+    failed(engine, a, clock.now - timedelta(days=2), diagnostic=json.dumps({"tool": "syncoid", "cause": "lineage", "exit_code": 2}))
     failed(engine, b, clock.now - timedelta(hours=1), diagnostic=json.dumps({"tool": "rsync", "cause": "transport", "exit_code": 12}))
     success(engine, b, clock.now - timedelta(days=2), 40)
     owe(engine, b, clock, status=due.DUE, wait_reason="source_busy")

@@ -59,12 +59,12 @@
       "delay_updates": true,
       "delete": false,
       "description": "",
-      "due_at": null,
-      "due_attempts": 0,
+      "due_at": "2026-11-02T11:50:30",
+      "due_attempts": 2,
       "due_coverage": null,
       "due_error": null,
-      "due_queue_seq": null,
-      "due_status": null,
+      "due_queue_seq": 0,
+      "due_status": "dispatched",
       "enabled": true,
       "exclude_patterns": "",
       "freshness": {
@@ -187,7 +187,7 @@
         "deadline_at": "2026-10-31T12:55:00Z",
         "kuma_status": "down",
         "last_success_at": "2026-10-31T12:40:30Z",
-        "last_success_run_id": 3,
+        "last_success_run_id": 4,
         "last_success_started_at": "2026-10-31T12:00:30Z",
         "occurrence_at": "2026-10-31T12:30:00Z",
         "queue_allowance_seconds": 0,
@@ -200,7 +200,7 @@
       "kuma_monitor_id": null,
       "kuma_push_token": null,
       "last_run_at": "2026-11-02T11:00:30",
-      "last_run_id": 2,
+      "last_run_id": 3,
       "last_run_state": "failed",
       "last_success_at": "2026-10-31T12:40:30Z",
       "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2075/test_frontend_fixture_is_the_r0/local-2",
@@ -225,7 +225,11 @@
           {
             "capacity_state": null,
             "elapsed_seconds": 10800,
-            "failure_state": null,
+            "failure_state": {
+              "attempts": 2,
+              "due_status": "dispatched",
+              "last_failure_cause": "lineage"
+            },
             "over_typical": null,
             "run_id": 1,
             "run_state": "running",
@@ -239,7 +243,7 @@
         "recovery_point": {
           "age_seconds": 170400,
           "finished_at": "2026-10-31T12:40:30Z",
-          "run_id": 3,
+          "run_id": 4,
           "state": "known"
         },
         "wait_reason": "source_busy"
