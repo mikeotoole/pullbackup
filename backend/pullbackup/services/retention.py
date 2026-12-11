@@ -19,12 +19,17 @@ Contract (the clauses are held by tests/test_retention_planner.py):
 * Default-deny. Only snapshots whose name matches an explicitly named family
   are ever candidates; an unknown family, unknown hold/clone/GUID/creation
   state, a dataset with no source counterpart or no common base, a resumable
-  or unknown receive state, and a snapshot dated in the future are PROTECTED.
+  or unknown receive state (also when the caller omits it), and a snapshot dated
+  in the future are PROTECTED. EVERY snapshot whose GUID exists on both sides
+  is protected as a lineage base (`common_base`), whatever its age, window or
+  family; only destination-only snapshots can ever be candidates.
   `DEFAULT_POLICY` names no family, so by default nothing is a candidate.
 * Fail closed. A missing, stale, future-stamped or incomplete destination or
-  source inventory, an unenumerated or out-of-scope descendant, a missing
-  descendant expectation, or an enumeration over the policy bounds BLOCKS the
-  whole plan: zero candidates.
+  source inventory, a missing, malformed or stale descendant manifest on EITHER
+  side (`expected_datasets` must equal the enumerated datasets exactly), an
+  unenumerated or out-of-scope descendant, an invalid or duplicate snapshot
+  name (`,` `@` `/` `%`, whitespace, empty), or an enumeration over the policy
+  bounds BLOCKS the whole plan: zero candidates.
 * Windows are deterministic UTC buckets (hour, day, Monday-aligned week)
   counted back from `now`; the newest snapshot of a family in a bucket
   represents it. At least `min_restorable` newest snapshots of EACH family
@@ -56,7 +61,10 @@ NOTHING_TO_PLAN = "nothing_to_plan"
 BLOCKED = "blocked"
 STATUSES = (PLANNED, NOTHING_TO_PLAN, BLOCKED)
 
-_DATASET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:%-]*(?:/[A-Za-z0-9][A-Za-z0-9_.:%-]*)*")
+_DATASET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*(?:/[A-Za-z0-9][A-Za-z0-9_.:-]*)*")
+# One snapshot short name. No `,` `@` `/` `%` or whitespace: a name is never a
+# multi-snapshot selector, bookmark or resume-token reference.
+_SNAPNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 _HOUR = 3600
 _DAY = 86400
 
@@ -89,7 +97,7 @@ class RetentionPolicy:
                 raise ValueError("family names must be non-empty and unique")
             if not f.prefix or f.prefix in prefixes:
                 raise ValueError("family prefixes must be non-empty and unique")
-            if any(c in f.prefix for c in "@/ \t\n"):
+            if any(c in f.prefix for c in "@/,% \t\n"):
                 raise ValueError("family prefix is not a snapshot-name prefix")
             if min(f.hourly, f.daily, f.weekly) < 0 or not (f.hourly or f.daily or f.weekly):
                 raise ValueError("a family must keep at least one window and none negative")
@@ -145,7 +153,7 @@ class Snapshot:
 class DatasetInventory:
     name: str
     snapshots: Iterable
-    resumable: Optional[bool] = False  # None = receive state unknown
+    resumable: Optional[bool] = None  # None (also when omitted) = receive state unknown: keep-only
 
 
 @dataclass(frozen=True)
@@ -272,14 +280,39 @@ def _enumerate(inv, label, policy, blockers):
             blockers.append(Blocker("enumeration_bound_exceeded", f"{label}:snapshots"))
             return None
         total += len(snaps)
+        seen = set()
         for s in snaps:
             if s.dataset != d.name:
                 blockers.append(Blocker("snapshot_dataset_mismatch", f"{d.name}@{s.name}"))
+            if not isinstance(s.name, str) or not _SNAPNAME.fullmatch(s.name):
+                blockers.append(Blocker("snapshot_name_invalid", f"{d.name}@{s.name!r}"))
+            elif s.name in seen:
+                blockers.append(Blocker("snapshot_name_duplicate", f"{d.name}@{s.name}"))
+            else:
+                seen.add(s.name)
         out[d.name] = (snaps, d.resumable)
     return out
 
 
-def _check_inventory(inv, label, now, policy, blockers, require_expected):
+def _check_expected(inv, enum, label, blockers):
+    """The explicit descendant manifest is mandatory for BOTH sides and must match the enumeration exactly."""
+    exp = inv.expected_datasets
+    if exp is None:
+        blockers.append(Blocker("descendant_expectation_missing", label))
+        return
+    if (not isinstance(exp, (set, frozenset)) or not exp
+            or any(not isinstance(n, str) or not _in_scope(n, inv.root) for n in exp)
+            or inv.root not in exp):
+        blockers.append(Blocker("descendant_expectation_invalid", label))
+        return
+    if enum is not None:
+        for missing in sorted(exp - set(enum)):
+            blockers.append(Blocker("descendant_not_enumerated", missing))
+        for extra in sorted(set(enum) - exp):
+            blockers.append(Blocker("dataset_not_expected", extra))
+
+
+def _check_inventory(inv, label, now, policy, blockers):
     if inv is None:
         return
     if not isinstance(inv.captured_at, int) or isinstance(inv.captured_at, bool) or inv.captured_at > now:
@@ -288,22 +321,22 @@ def _check_inventory(inv, label, now, policy, blockers, require_expected):
         blockers.append(Blocker(f"{label}_inventory_stale"))
     if inv.complete is not True:
         blockers.append(Blocker(f"{label}_inventory_incomplete"))
-    if inv.expected_datasets is None:
-        if require_expected:
-            blockers.append(Blocker("descendant_expectation_missing", label))
 
 
 def _inventory_digest(enum, inv) -> dict:
     rows = sorted(
-        (dsname, s.name, s.guid, s.creation, s.holds,
-         None if s.clones is None else sorted(s.clones), s.used)
-        for dsname, v in enum.items() if v for s in v[0]
+        ((dsname, s.name, s.guid, s.creation, s.holds,
+          None if s.clones is None else sorted(s.clones), s.used)
+         for dsname, v in enum.items() if v for s in v[0]),
+        key=repr,
     )
     flags = sorted((dsname, v[1]) for dsname, v in enum.items() if v)
     return {
         "root": inv.root,
         "captured_at": inv.captured_at,
         "datasets": len(enum),
+        "expected": None if not isinstance(inv.expected_datasets, (set, frozenset))
+        or not all(isinstance(n, str) for n in inv.expected_datasets) else sorted(inv.expected_datasets),
         "snapshots": len(rows),
         "digest": _digest({"rows": rows, "flags": [[a, b] for a, b in flags], "complete": inv.complete}),
     }
@@ -369,16 +402,16 @@ def _classify_dataset(dsname, snaps, resumable, src_snaps, policy, now):
         for r in safety.values():
             r.add("lineage_unknown")
     else:
+        # EVERY GUID present on both sides is a lineage base (a later send may
+        # need any of them): protected whatever its age, window or family.
         src_guids = {s.guid for s in src_snaps if s.guid}
-        common = [s for s in snaps if s.guid and s.guid in src_guids and isinstance(s.creation, int)]
+        common = [s for s in snaps if s.guid and s.guid in src_guids]
         if not common:
             for r in safety.values():
                 r.add("no_common_base")
         else:
-            base = max(common, key=lambda s: (s.creation, s.name))
-            for s in snaps:
-                if s.guid == base.guid:
-                    safety[s.name].add("common_base")
+            for s in common:
+                safety[s.name].add("common_base")
 
     fam = {}
     for s in snaps:
@@ -430,13 +463,12 @@ def plan_retention(destination, source, policy: RetentionPolicy, now: int) -> Re
     blockers: list = []
     dest = _enumerate(destination, "destination", policy, blockers)
     src = _enumerate(source, "source", policy, blockers)
-    _check_inventory(destination, "destination", now, policy, blockers, require_expected=True)
-    _check_inventory(source, "source", now, policy, blockers, require_expected=False)
+    _check_inventory(destination, "destination", now, policy, blockers)
+    _check_inventory(source, "source", now, policy, blockers)
 
-    for label, inv, enum in (("destination", destination, dest), ("source", source, src)):
-        if enum is not None and inv.expected_datasets is not None:
-            for missing in sorted(set(inv.expected_datasets) - set(enum)):
-                blockers.append(Blocker("descendant_not_enumerated", missing))
+    for label, inv in (("destination", destination), ("source", source)):
+        if inv is not None and isinstance(inv.root, str) and _DATASET.fullmatch(inv.root):
+            _check_expected(inv, dest if label == "destination" else src, label, blockers)
 
     inventories = {}
     for label, inv, enum in (("destination", destination, dest), ("source", source, src)):

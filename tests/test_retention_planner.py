@@ -34,6 +34,7 @@ H = "zfs-auto-snap_hourly-"
 D = "zfs-auto-snap_daily-"
 ROOT = "tank/dest/task"
 SROOT = "pool/src"
+BASE = "syncoid_base"
 
 
 def policy(**kw):
@@ -55,7 +56,13 @@ def inv(root, datasets, captured_at=NOW, complete=True, expected="auto"):
     return Inventory(root, tuple(datasets), captured_at, complete, expected)
 
 
-def ds(name, snaps, resumable=False):
+def ds(name, snaps, resumable=False, base=True):
+    """A destination dataset. By default it also carries ONE snapshot shared with
+    the source (`BASE`, an unknown family so it never shifts a window); every
+    other snapshot is destination-only disposable data unless a test shares it."""
+    snaps = list(snaps)
+    if base:
+        snaps.append(S(name, BASE, "BASEGUID-" + name[len(ROOT):], NOW - 60, 0, (), 0))
     return DI(name, tuple(snaps), resumable)
 
 
@@ -63,12 +70,14 @@ def plan_of(dest, source=None, pol=None, now=NOW):
     return R.plan_retention(dest, source, pol or policy(), now)
 
 
-def mirror(dest_inv, root=SROOT):
-    """A source inventory carrying the same GUIDs as the destination."""
+def mirror(dest_inv, root=SROOT, share=None):
+    """A source inventory carrying the destination's GUIDs for the snapshots `share` selects
+    (default: only the shared `BASE`). Everything else is destination-only."""
+    share = share or (lambda s: s.name == BASE)
     out = []
     for d in dest_inv.datasets:
         rel = d.name[len(dest_inv.root):]
-        out.append(ds(root + rel, [S(root + rel, s.name, s.guid, s.creation, 0, (), 0) for s in d.snapshots]))
+        out.append(ds(root + rel, [S(root + rel, s.name, s.guid, s.creation, 0, (), 0) for s in d.snapshots if share(s)], base=False))
     return inv(root, out)
 
 
@@ -239,7 +248,7 @@ def test_hold_clone_and_unknown_property_protections(kw, reason):
     if "guid" in kw:
         dest, victim = _old_target()
         victim = S(ROOT, victim.name, None, victim.creation, 0, (), 0)
-        dest = inv(ROOT, [ds(ROOT, list(dest.datasets[0].snapshots[:-1]) + [victim])])
+        dest = inv(ROOT, [ds(ROOT, [s for s in dest.datasets[0].snapshots if s.name not in (victim.name, BASE)] + [victim])])
         reason = "guid_unknown"
     else:
         dest, victim = _old_target(**kw)
@@ -256,27 +265,87 @@ def test_duplicate_guid_in_a_dataset_is_protected():
     assert "guid_duplicate" in protections(plan, ROOT, H + "a")
 
 
-def test_newest_common_base_with_source_is_protected_even_when_outside_every_window():
+def test_every_common_guid_is_protected_even_when_a_newer_common_guid_exists():
     old = snap(ROOT, H + "base", 40 * HOUR, guid="BASE")
     dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4]) + [old])])
     # source only knows the old base (it has pruned everything else the destination has)
-    source = inv(SROOT, [ds(SROOT, [S(SROOT, H + "base", "BASE", NOW - 40 * HOUR, 0, (), 0)])])
+    source = inv(SROOT, [ds(SROOT, [S(SROOT, H + "base", "BASE", NOW - 40 * HOUR, 0, (), 0)], base=False)])
     plan = plan_of(dest, source)
     assert (ROOT, H + "base") not in candidates(plan)
     assert "common_base" in protections(plan, ROOT, H + "base")
-    # the same snapshot is a candidate once the source has moved on to a newer common guid
+    # a NEWER common guid does not release the older one (newest-only protection is the defect)
     newer = [s for s in dest.datasets[0].snapshots if s.name == H + "1"][0]
     source2 = inv(SROOT, [ds(SROOT, [S(SROOT, H + "base", "BASE", NOW - 40 * HOUR, 0, (), 0),
-                                      S(SROOT, "n", newer.guid, newer.creation, 0, (), 0)])])
-    assert (ROOT, H + "base") in candidates(plan_of(dest, source2))
+                                      S(SROOT, "n", newer.guid, newer.creation, 0, (), 0)], base=False)])
+    plan2 = plan_of(dest, source2)
+    assert (ROOT, H + "base") not in candidates(plan2)
+    assert "common_base" in protections(plan2, ROOT, H + "base")
+    assert "common_base" in protections(plan2, ROOT, H + "1")
+
+
+def test_vp_probe_two_shared_guids_hourly1_proposes_nothing():
+    """Exact VP reproduction: source and destination both hold GUID1(old)+GUID2(new), hourly=1."""
+    old = S(ROOT, H + "old", "GUID1", NOW - 30 * HOUR, 0, (), 0)
+    new = S(ROOT, H + "new", "GUID2", NOW - 60, 0, (), 0)
+    dest = inv(ROOT, [DI(ROOT, (old, new), False)])
+    src = inv(SROOT, [DI(SROOT, (S(SROOT, H + "old", "GUID1", old.creation, 0, (), 0),
+                                 S(SROOT, H + "new", "GUID2", new.creation, 0, (), 0)), False)])
+    pol = policy(families=(FamilyRule("hourly", H, hourly=1),))
+    plan = plan_of(dest, src, pol)
+    assert plan.candidates == () and plan.status == R.NOTHING_TO_PLAN
+    assert "common_base" in protections(plan, ROOT, H + "old")
+    # source manifest absent: blocked, still zero candidates
+    nosrc = inv(SROOT, src.datasets, expected=None)
+    _blocked(plan_of(dest, nosrc, pol), "descendant_expectation_missing")
+
+
+def test_destination_only_snapshots_are_still_disposed_positive_control():
+    dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5]))])
+    plan = plan_of(dest, mirror(dest))
+    assert candidates(plan) == {(ROOT, H + "4"), (ROOT, H + "5")}
+
+
+def test_every_common_guid_of_every_descendant_and_family_is_never_a_candidate():
+    names = [ROOT, ROOT + "/child", ROOT + "/child/grand", ROOT + "/other"]
+    shared_names = {}
+    dsets = []
+    for n in names:
+        mine = (hourly_set(n, range(1, 9)) + [snap(n, f"{D}{d}", d * DAY + 60) for d in range(1, 9)]
+                + [snap(n, "manual-" + str(i), (50 + i) * HOUR) for i in range(3)])
+        shared_names[n] = {s.name for i, s in enumerate(mine) if i % 2 == 0}  # every other one is shared
+        dsets.append(ds(n, mine))
+    dest = inv(ROOT, dsets)
+    src = mirror(dest, share=lambda s: s.name == BASE or s.name in shared_names[s.dataset])
+    plan = plan_of(dest, src)
+    assert plan.status == R.PLANNED
+    src_guids = {n: {s.guid for d in src.datasets for s in d.snapshots if d.name == SROOT + n[len(ROOT):]} for n in names}
+    for d in dest.datasets:
+        for s in d.snapshots:
+            if s.guid in src_guids[d.name]:
+                assert (d.name, s.name) not in candidates(plan), (d.name, s.name)
+                assert "common_base" in protections(plan, d.name, s.name) or (d.name, s.name) in {(k.dataset, k.name) for k in plan.kept}
+    # destination-only family members outside every window remain disposable
+    assert any(c.dataset == names[1] for c in plan.candidates)
+    assert any(c.family == "daily" for c in plan.candidates)
+    for c in plan.candidates:
+        assert c.guid not in src_guids[c.dataset]
+
+
+def test_common_guid_matching_ignores_unreported_creation():
+    odd = S(ROOT, H + "odd", "SHARED", None, 0, (), 0)
+    dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4]) + [odd])])
+    src = inv(SROOT, [ds(SROOT, [S(SROOT, H + "odd", "SHARED", None, 0, (), 0)], base=False)])
+    plan = plan_of(dest, src)
+    assert "common_base" in protections(plan, ROOT, H + "odd")
+    assert (ROOT, H + "odd") not in candidates(plan)
 
 
 def test_common_base_is_matched_by_guid_not_by_name():
     old = snap(ROOT, H + "base", 40 * HOUR, guid="BASE")
     dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4]) + [old])])
-    renamed = inv(SROOT, [ds(SROOT, [S(SROOT, "totally-different-name", "BASE", NOW - 40 * HOUR, 0, (), 0)])])
+    renamed = inv(SROOT, [ds(SROOT, [S(SROOT, "totally-different-name", "BASE", NOW - 40 * HOUR, 0, (), 0)], base=False)])
     assert "common_base" in protections(plan_of(dest, renamed), ROOT, H + "base")
-    same_name_other_guid = inv(SROOT, [ds(SROOT, [S(SROOT, H + "base", "OTHER", NOW - 40 * HOUR, 0, (), 0)])])
+    same_name_other_guid = inv(SROOT, [ds(SROOT, [S(SROOT, H + "base", "OTHER", NOW - 40 * HOUR, 0, (), 0)], base=False)])
     plan = plan_of(dest, same_name_other_guid)
     assert "no_common_base" in {r for p in plan.protected if p.dataset == ROOT for r in p.reasons}
     assert (ROOT, H + "base") not in candidates(plan)  # whole dataset protected: base unknown
@@ -284,7 +353,7 @@ def test_common_base_is_matched_by_guid_not_by_name():
 
 def test_dataset_without_a_source_counterpart_is_protected_whole():
     dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5])), ds(ROOT + "/orphan", hourly_set(ROOT + "/orphan", [1, 2, 3, 4, 5]))])
-    source = inv(SROOT, [ds(SROOT, [S(SROOT, s.name, s.guid, s.creation, 0, (), 0) for s in dest.datasets[0].snapshots])])
+    source = inv(SROOT, [ds(SROOT, [S(SROOT, s.name, s.guid, s.creation, 0, (), 0) for s in dest.datasets[0].snapshots if s.name == BASE], base=False)])
     plan = plan_of(dest, source)
     assert all(d == ROOT for d, _ in candidates(plan)) and candidates(plan)
     assert all("lineage_unknown" in p.reasons for p in plan.protected if p.dataset == ROOT + "/orphan")
@@ -297,6 +366,53 @@ def test_incomplete_or_unknown_resumable_receive_protects_the_whole_dataset(resu
     assert plan.candidates == ()
     want = "receive_resumable" if resumable else "receive_state_unknown"
     assert all(want in p.reasons for p in plan.protected)
+
+
+def test_omitted_receive_state_is_unknown_keep_only_not_assumed_clean():
+    assert DI.__dataclass_fields__["resumable"].default is None
+    snaps = tuple(hourly_set(ROOT, [1, 2, 3, 4, 5, 6]))
+    omitted = inv(ROOT, [DI(ROOT, snaps + (S(ROOT, BASE, "BG", NOW - 60, 0, (), 0),))])  # resumable omitted
+    src = inv(SROOT, [DI(SROOT, (S(SROOT, BASE, "BG", NOW - 60, 0, (), 0),), False)])
+    plan = plan_of(omitted, src)
+    assert plan.candidates == () and plan.status == R.NOTHING_TO_PLAN
+    assert plan.protected and all("receive_state_unknown" in p.reasons for p in plan.protected)
+    # positive control: the SAME data with receive state explicitly known-clean disposes of the old ones
+    known = inv(ROOT, [DI(ROOT, omitted.datasets[0].snapshots, False)])
+    assert candidates(plan_of(known, src)) == {(ROOT, H + "4"), (ROOT, H + "5"), (ROOT, H + "6")}
+
+
+_BAD_SNAP_NAMES = ["a,b", "a@b", "a/b", "a%b", "", " a", "a b", "a\n", "@a", "a,", "-a", None, 7]
+
+
+@pytest.mark.parametrize("side", ["dest", "src"])
+@pytest.mark.parametrize("name", _BAD_SNAP_NAMES, ids=repr)
+def test_ambiguous_snapshot_names_block_with_no_candidates(side, name):
+    dest, src = _good()
+    assert plan_of(dest, src).status == R.PLANNED  # control
+    root = ROOT if side == "dest" else SROOT
+    base = dest if side == "dest" else src
+    bad = DI(root, tuple(base.datasets[0].snapshots) + (S(root, name, "G-bad", NOW - 900 * HOUR, 0, (), 0),), False)
+    changed = inv(root, [bad])
+    plan = plan_of(changed, src) if side == "dest" else plan_of(dest, changed)
+    _blocked(plan, "snapshot_name_invalid")
+
+
+@pytest.mark.parametrize("side", ["dest", "src"])
+def test_duplicate_snapshot_identity_blocks(side):
+    dest, src = _good()
+    root = ROOT if side == "dest" else SROOT
+    base = dest if side == "dest" else src
+    first = base.datasets[0].snapshots[0]
+    dup = DI(root, tuple(base.datasets[0].snapshots) + (S(root, first.name, "G-other", first.creation, 0, (), 0),), False)
+    changed = inv(root, [dup])
+    plan = plan_of(changed, src) if side == "dest" else plan_of(dest, changed)
+    _blocked(plan, "snapshot_name_duplicate")
+
+
+def test_family_prefix_cannot_be_a_multi_snapshot_selector():
+    for bad in ("a,b", "a%", "x@y"):
+        with pytest.raises(ValueError):
+            RetentionPolicy(families=(FamilyRule("a", bad, hourly=1),))
 
 
 def test_at_least_one_recent_restorable_version_survives_when_everything_is_old():
@@ -391,6 +507,56 @@ def test_descendant_expectation_absent_blocks_rather_than_assuming_none():
     _blocked(plan_of(dest, mirror(dest)), "descendant_expectation_missing")
 
 
+def test_source_descendant_expectation_absent_blocks():
+    dest, src = _good()
+    nosrc = Inventory(SROOT, src.datasets, NOW, True, None)
+    plan = plan_of(dest, nosrc)
+    _blocked(plan, "descendant_expectation_missing")
+    assert ("descendant_expectation_missing", "source") in {(b.reason, b.subject) for b in plan.blockers}
+
+
+def _bad_manifests(root):
+    return {
+        "empty": frozenset(),
+        "string": root,
+        "list": [root],
+        "non_str_member": frozenset({root, 7}),
+        "root_missing": frozenset({root + "/x"}),
+        "out_of_scope_member": frozenset({root, "tank/elsewhere"}),
+        "lookalike_member": frozenset({root, root + "-sibling"}),
+    }
+
+
+@pytest.mark.parametrize("which", ["dest", "src"])
+@pytest.mark.parametrize("kind", sorted(_bad_manifests("x")))
+def test_malformed_manifest_on_either_side_blocks(which, kind):
+    dest, src = _good()
+    root = ROOT if which == "dest" else SROOT
+    bad = _bad_manifests(root)[kind]
+    if which == "src":
+        src = Inventory(SROOT, src.datasets, NOW, True, bad)
+    else:
+        dest = Inventory(ROOT, dest.datasets, NOW, True, bad)
+    plan = plan_of(dest, src)
+    assert plan.status == R.BLOCKED and plan.candidates == ()
+    assert ("descendant_expectation_invalid", "destination" if which == "dest" else "source") in {(b.reason, b.subject) for b in plan.blockers}
+
+
+@pytest.mark.parametrize("which", ["dest", "src"])
+def test_stale_or_partial_manifest_blocks_both_directions(which):
+    dest, src = _good()
+    root = ROOT if which == "dest" else SROOT
+    base = dest if which == "dest" else src
+    # manifest names a descendant that was not enumerated (partial enumeration)
+    more = Inventory(root, base.datasets, NOW, True, frozenset({root, root + "/gone"}))
+    # manifest lacks a dataset that WAS enumerated (stale manifest)
+    extra = Inventory(root, tuple(base.datasets) + (ds(root + "/new", [], base=False),), NOW, True, frozenset({root}))
+    for case, reason in ((more, "descendant_not_enumerated"), (extra, "dataset_not_expected")):
+        d, s = (case, src) if which == "dest" else (dest, case)
+        plan = plan_of(d, s)
+        _blocked(plan, reason)
+
+
 def test_dataset_outside_the_root_blocks_and_is_never_planned():
     outside = "tank/other/x"
     dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5])), ds(outside, hourly_set(outside, [1, 2, 3, 4, 5]))],
@@ -420,7 +586,7 @@ def test_enumeration_is_bounded_by_dataset_count():
 
 
 def test_enumeration_is_bounded_by_snapshot_count():
-    pol = policy(max_snapshots=5)
+    pol = policy(max_snapshots=6)
     dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, range(1, 7)))], expected=frozenset({ROOT}))
     _blocked(plan_of(dest, mirror(dest), pol), "enumeration_bound_exceeded")
     ok = inv(ROOT, [ds(ROOT, hourly_set(ROOT, range(1, 6)))], expected=frozenset({ROOT}))
