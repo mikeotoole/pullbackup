@@ -79,6 +79,12 @@ class LogCapture:
         self._transports: list[asyncio.BaseTransport] = []
         self._child_fds: list[int] = []
         self.write_error: Optional[OSError] = None
+        self.pump_failed = False
+
+    @property
+    def failed(self) -> bool:
+        """True when the log may be truncated: a sink write failed or a pump died."""
+        return self.write_error is not None or self.pump_failed
 
     def _write(self, frame: bytes) -> None:
         if self.write_error is not None:
@@ -134,7 +140,11 @@ class LogCapture:
             _, pending = await asyncio.wait(self._tasks, timeout=timeout)
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+            results = await asyncio.gather(*self._tasks, return_exceptions=True)
+            # A pump that died on its own (not our timeout cancellation, which
+            # surfaces as CancelledError) stopped writing: the log is truncated.
+            if any(isinstance(r, Exception) for r in results):
+                self.pump_failed = True
         for transport in self._transports:
             transport.close()
         for framer in self._framers:

@@ -451,6 +451,72 @@ async def test_exit_zero_with_failed_log_capture_is_never_success(
         assert due.last_success_at(s, task) is None
 
 
+@pytest.fixture
+def dying_pump(monkeypatch):
+    """A pump that reads one chunk, then dies like a fatal pipe read error."""
+    import errno
+
+    async def pump(reader, framer):
+        chunk = await reader.read(lc.READ_SIZE)
+        if chunk:
+            framer.feed(chunk)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(lc, "_pump", pump)
+
+
+@pytest.mark.asyncio
+async def test_capture_reports_failure_when_a_pump_dies(tmp_path, dying_pump):
+    with open(tmp_path / "run.log", "wb") as logf:
+        cap = lc.LogCapture(logf)
+        out_fd, err_fd = await cap.open()
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", "echo hi; echo there >&2", stdout=out_fd, stderr=err_fd,
+        )
+        cap.release_child_ends()
+        await proc.wait()
+        await cap.settle()
+    assert cap.failed is True
+
+
+@pytest.mark.asyncio
+async def test_capture_is_not_failed_when_pumps_finish_or_are_timeout_cancelled(tmp_path):
+    with open(tmp_path / "run.log", "wb") as logf:
+        cap = lc.LogCapture(logf)
+        out_fd, err_fd = await cap.open()
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", "echo hi; sleep 30 & exit 3", stdout=out_fd, stderr=err_fd,
+        )
+        cap.release_child_ends()
+        await proc.wait()
+        await cap.settle(timeout=0.5)  # grandchild holds pipes: pumps are cancelled
+    assert cap.failed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_type,streams", CAPTURE_ROWS)
+async def test_exit_zero_with_dead_capture_pump_is_never_success(
+    sqlite_engine, tmp_path, clock, scripted, dying_pump, task_type, streams
+):
+    import json
+    src = make_source(sqlite_engine)
+    task = make_task(sqlite_engine, tmp_path, src, 0, clock.now, task_type=task_type)
+    if task_type == "syncoid":
+        with Session(sqlite_engine) as s:
+            row = s.get(Task, task)
+            row.remote_path, row.local_path = "tank/src", "cache/docker_remote/dst"
+            s.add(row)
+            s.commit()
+    scripted(code=0, **streams)
+    await scheduler._execute(task)
+    await drain()
+    run = last_run(sqlite_engine, task)
+    assert run.state == RunState.failed and run.exit_code == 0
+    assert json.loads(run.diagnostic) == {"tool": task_type, "cause": "unknown", "exit_code": 0}
+    with Session(sqlite_engine) as s:
+        assert due.last_success_at(s, task) is None
+
+
 def test_exit_zero_with_unreadable_log_is_not_certified_complete(tmp_path):
     d = diag.classify("rsync", 0, tmp_path / "missing.log")
     assert d.cause == "unknown" and d.tool == "rsync" and d.message

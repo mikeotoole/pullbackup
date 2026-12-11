@@ -804,7 +804,7 @@ async def _execute_run(run_id: int) -> int:
                         # `_await_bounded` has reaped the group on timeout and
                         # cancellation, so the pipes reach EOF; settle is bounded.
                         await capture.settle()
-                        capture_failed = capture.write_error is not None
+                        capture_failed = capture.failed
         except RunTimeout:
             # The bound that did not exist during the 2026-09 incident. The
             # subprocess group has already been terminated by `_await_bounded`,
