@@ -411,8 +411,8 @@ class _FullSink:
 def full_log_sink(monkeypatch):
     original = lc.LogCapture.__init__
 
-    def init(self, sink):
-        original(self, _FullSink(sink))
+    def init(self, sink, *args, **kwargs):
+        original(self, _FullSink(sink), *args, **kwargs)
 
     monkeypatch.setattr(lc.LogCapture, "__init__", init)
 

@@ -73,6 +73,42 @@ _PHRASE = {
 
 _SPLIT = re.compile(rb"[\r\n]")
 
+# A frame that PROVES the destination can no longer be written, in the exact
+# shape of the run's own tool. Deliberately far narrower than the ``enospc``
+# cause above: that one explains a failure after the fact from anywhere in the
+# log, this one is allowed to END a still-running transfer, so it is anchored at
+# the start of the line and at its end. Applied to the child's STDERR frames only
+# (log_capture), because stdout carries file names a user controls.
+FATAL_RECEIVE: dict[str, re.Pattern] = {
+    "rsync": re.compile(
+        rb"^rsync: (?:\[receiver\] )?write failed on [^\r\n]+: "
+        rb"No space left on device \(28\)[ \t]*[\r\n]*$"
+    ),
+    "syncoid": re.compile(
+        rb"^(?:CRITICAL ERROR: )?cannot receive [^:\r\n]+: out of space[ \t]*[\r\n]*$"
+    ),
+}
+
+
+def fatal_receive_pattern(tool: str) -> Optional[re.Pattern]:
+    """The proven-fatal-receive pattern for `tool`; None = nothing can prove it."""
+    return FATAL_RECEIVE.get(tool)
+
+
+def fatal_receive(tool: str, cleanup_proven: bool) -> Diagnostic:
+    """The diagnosis of a run the runner ended on a proven fatal receive error."""
+    tail = (
+        "process group terminated"
+        if cleanup_proven
+        else "process group termination NOT proven"
+    )
+    return Diagnostic(
+        tool=tool,
+        cause="enospc",
+        message=f"{tool} fatal receive error: {_PHRASE['enospc']}; {tail}",
+        exit_code=-1,
+    )
+
 
 @dataclass(frozen=True)
 class Diagnostic:

@@ -105,6 +105,24 @@ class RunTimeout(RuntimeError):
     """
 
 
+class RunFatalReceive(RuntimeError):
+    """A positively classified fatal receive error ended a still-live run.
+
+    Raised by `_await_bounded` AFTER the process group was reaped; `cleanup_proven`
+    says whether the group was proven empty. A FAILURE, never a cancellation.
+    """
+
+    def __init__(self, cleanup_proven: bool):
+        super().__init__("proven fatal receive error")
+        self.cleanup_proven = cleanup_proven
+
+
+# Bound on the KILL sweep that proves a fatal run's group is empty.
+FATAL_REAP_SECONDS = 10.0
+# How long a leader that printed a proven fatal line may take to exit by itself.
+FATAL_EXIT_GRACE_SECONDS = 1.0
+
+
 class CancelOutcome(str, Enum):
     """What a cancellation request actually achieved. Every value is honest.
 
@@ -641,8 +659,105 @@ def _remaining(deadline: Optional[float]) -> Optional[float]:
     return max(0.0, deadline - asyncio.get_running_loop().time())
 
 
+async def _reap_fatal_group(proc: asyncio.subprocess.Process) -> bool:
+    """Terminate the group of a run ended on a proven fatal receive error.
+
+    Returns True only when the group is PROVEN empty. First the one existing
+    TERM -> 5s -> KILL path (`_shield_process_cleanup`), which only covers a
+    leader that is still alive; then a KILL sweep of the same group, because a
+    TERM-immune descendant (a stuck ssh, a `zfs receive`) outlives a leader that
+    died of TERM and would keep writing after ownership was released. The group
+    id stays reserved while any member lives, so signalling it cannot reach an
+    unrelated process. Bounded, and the result is reported honestly: False means
+    something in the group was still signalable at the bound.
+    """
+    await _shield_process_cleanup(proc)
+    loop = asyncio.get_running_loop()
+    stop = loop.time() + FATAL_REAP_SECONDS
+    while True:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        if loop.time() >= stop:
+            return False
+        await asyncio.sleep(0.05)
+
+
+async def _await_bounded_or_fatal(
+    proc: asyncio.subprocess.Process,
+    remaining: Optional[float],
+    timeout: int,
+    fatal: asyncio.Event,
+) -> int:
+    """`_await_bounded` that also ends the run when `fatal` is set while the
+    child is still alive. A natural exit that wins the race keeps its own exit
+    code (no reap, ordinary classification); the wall ceiling is unchanged."""
+    wait_task = asyncio.ensure_future(proc.wait())
+    fatal_task = asyncio.ensure_future(fatal.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {wait_task, fatal_task},
+            timeout=remaining,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    except asyncio.CancelledError:
+        await _shield_process_cleanup(proc)
+        raise
+    finally:
+        for task in (wait_task, fatal_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(wait_task, fatal_task, return_exceptions=True)
+    if wait_task in done and not wait_task.cancelled():
+        return wait_task.result()
+    if fatal_task in done:
+        # The tool usually exits by itself right after printing its fatal line;
+        # give it a moment so a natural exit keeps its own exit code and is
+        # classified the ordinary way. Only a still-live group is reaped.
+        try:
+            return await asyncio.wait_for(proc.wait(), FATAL_EXIT_GRACE_SECONDS)
+        except TimeoutError:
+            pass
+        log.error("proven fatal receive error; terminating the run's process group")
+        proven = await _shield_fatal_reap(proc)
+        raise RunFatalReceive(proven)
+    log.error(
+        "run subprocess exceeded the %ss execution timeout; terminating "
+        "its process group",
+        timeout,
+    )
+    await _shield_process_cleanup(proc)
+    raise RunTimeout(timeout)
+
+
+async def _shield_fatal_reap(proc: asyncio.subprocess.Process) -> bool:
+    """`_reap_fatal_group`, finished even if the execution task is cancelled.
+
+    A cancellation that arrives meanwhile is not lost: the reap completes (the
+    group is never abandoned half-killed) and the cancellation is then re-raised,
+    so an operator cancel still ends as `cancelled`."""
+    cleanup = asyncio.create_task(_reap_fatal_group(proc))
+    cancelled = False
+    while True:
+        try:
+            proven = await asyncio.shield(cleanup)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+            if cleanup.done():
+                proven = cleanup.result()
+                break
+    if cancelled:
+        raise asyncio.CancelledError()
+    return proven
+
+
 async def _await_bounded(
-    proc: asyncio.subprocess.Process, deadline: Optional[float], timeout: int
+    proc: asyncio.subprocess.Process,
+    deadline: Optional[float],
+    timeout: int,
+    fatal: Optional[asyncio.Event] = None,
 ) -> int:
     """Wait for `proc`, killing its process group if the run's deadline passes.
 
@@ -668,6 +783,8 @@ async def _await_bounded(
     and an application shutdown behave exactly as they did before.
     """
     remaining = _remaining(deadline)
+    if fatal is not None:
+        return await _await_bounded_or_fatal(proc, remaining, timeout, fatal)
     if remaining is None:
         return await proc.wait()
     try:
@@ -773,6 +890,7 @@ async def _execute_run(run_id: int) -> int:
         cancellation: Optional[asyncio.CancelledError] = None
         timed_out_after: Optional[int] = None
         capture_failed = False
+        fatal_receive: Optional[RunFatalReceive] = None
         try:
             # The destination descriptor is opened here and stays open across
             # `create_subprocess_exec`, because rsync dereferences /proc/self/fd/N
@@ -784,7 +902,9 @@ async def _execute_run(run_id: int) -> int:
                     logf.flush()
                     # Separate pipes, framed into the log (log_capture): one
                     # merged fd let unterminated progress glue onto diagnostics.
-                    capture = log_capture.LogCapture(logf)
+                    capture = log_capture.LogCapture(
+                        logf, fatal=run_diagnostics.fatal_receive_pattern(task.task_type)
+                    )
                     out_fd, err_fd = await capture.open()
                     try:
                         proc = await asyncio.create_subprocess_exec(
@@ -799,7 +919,9 @@ async def _execute_run(run_id: int) -> int:
                         raise
                     capture.release_child_ends()
                     try:
-                        exit_code = await _await_bounded(proc, deadline, timeout)
+                        exit_code = await _await_bounded(
+                            proc, deadline, timeout, capture.fatal_event
+                        )
                     finally:
                         # `_await_bounded` has reaped the group on timeout and
                         # cancellation, so the pipes reach EOF; settle is bounded.
@@ -817,6 +939,18 @@ async def _execute_run(run_id: int) -> int:
                 logf.write(
                     f"\n# runner timeout after {timeout}s; subprocess group "
                     f"terminated\n".encode()
+                )
+            exit_code = -1
+        except RunFatalReceive as fatal:
+            # A positively classified fatal receive error ended the run; the
+            # group was reaped (and proven empty or not) before this raised, so
+            # the owners below are released only after that.
+            fatal_receive = fatal
+            with open(log_path, "ab") as logf:
+                logf.write(
+                    b"\n# runner: proven fatal receive error; subprocess group "
+                    + (b"terminated" if fatal.cleanup_proven else b"termination NOT proven")
+                    + b"\n"
                 )
             exit_code = -1
         except asyncio.CancelledError as exc:
@@ -903,6 +1037,15 @@ async def _execute_run(run_id: int) -> int:
                     f"run exceeded the {timed_out_after}s execution timeout "
                     f"and its process group was terminated"
                 )
+            elif fatal_receive is not None:
+                # `failed`: a proven fatal receive error, with the tool's real
+                # cause. Never success and never `cancelled`.
+                run.state = RunState.failed
+                fatal_diag = run_diagnostics.fatal_receive(
+                    task.task_type, fatal_receive.cleanup_proven
+                )
+                run.error_message = fatal_diag.message
+                run.diagnostic = fatal_diag.as_json()
             elif exit_code != 0:
                 diagnosis = run_diagnostics.classify(task.task_type, exit_code, log_path)
                 run.error_message = diagnosis.message

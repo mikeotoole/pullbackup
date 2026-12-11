@@ -72,8 +72,12 @@ async def _pump(reader: asyncio.StreamReader, framer: Framer) -> None:
 class LogCapture:
     """Pump a process's stdout and stderr into ``sink`` as whole frames."""
 
-    def __init__(self, sink: BinaryIO):
+    def __init__(self, sink: BinaryIO, fatal: Optional[re.Pattern] = None):
         self._sink = sink
+        # A STDERR frame matching `fatal` sets `fatal_event`. Never set from
+        # stdout, from a partial frame, or when no pattern was supplied.
+        self._fatal = fatal
+        self.fatal_event = asyncio.Event()
         self._framers: list[Framer] = []
         self._tasks: list[asyncio.Task] = []
         self._transports: list[asyncio.BaseTransport] = []
@@ -95,6 +99,15 @@ class LogCapture:
         except OSError as error:
             self.write_error = error
 
+    def _write_stderr(self, frame: bytes) -> None:
+        if self._fatal is not None and self._fatal.search(frame):
+            self.fatal_event.set()
+        self._write(frame)
+
+    def make_framers(self) -> tuple[Framer, Framer]:
+        """(stdout, stderr) framers; only the stderr one can signal fatal."""
+        return Framer(self._write), Framer(self._write_stderr)
+
     async def open(self) -> tuple[int, int]:
         """Create the two pipes; return the child's (stdout, stderr) write fds.
 
@@ -106,7 +119,8 @@ class LogCapture:
         (or spawning failed).
         """
         loop = asyncio.get_running_loop()
-        for _ in range(2):
+        stdout_framer, stderr_framer = self.make_framers()
+        for framer in (stdout_framer, stderr_framer):
             read_fd, write_fd = os.pipe()
             self._child_fds.append(write_fd)
             reader = asyncio.StreamReader()
@@ -115,7 +129,6 @@ class LogCapture:
                 os.fdopen(read_fd, "rb", 0),
             )
             self._transports.append(transport)
-            framer = Framer(self._write)
             self._framers.append(framer)
             self._tasks.append(asyncio.ensure_future(_pump(reader, framer)))
         return self._child_fds[0], self._child_fds[1]
