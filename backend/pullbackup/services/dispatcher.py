@@ -165,7 +165,6 @@ async def dispatch_due() -> list[int]:
             )
             claimed_sources: set[int] = set()
             claimed_dests: list[tuple[str, ...]] = []
-            capacity_cache: dict = {}
             for row in rows:
                 if row.status != due.DISPATCHED:
                     owner = session.get(Task, row.task_id)
@@ -216,7 +215,7 @@ async def dispatch_due() -> list[int]:
                     # unlike a busy peer, claims NO scope: it cannot start, so
                     # it must not hold its source or destination against
                     # unrelated work.
-                    decision = await capacity.admit(session, task, now, capacity_cache)
+                    decision = await capacity.admit(session, task, now)
                     if not decision.ok:
                         if row.wait_reason != capacity.WAIT_REASON:
                             row.wait_reason = capacity.WAIT_REASON

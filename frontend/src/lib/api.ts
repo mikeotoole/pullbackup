@@ -75,6 +75,22 @@ export type Task = {
   last_success_at?: string | null;
   /** The ONE successful-backup freshness projection (server: services/freshness.py). */
   freshness?: Freshness | null;
+  /** Open receive-capacity circuit blocking this task, if any. */
+  capacity?: CapacityBlock | null;
+};
+
+/** Open receive-capacity circuit (server: services/capacity.py). */
+export type CapacityBlock = {
+  dataset: string;
+  reason: string;
+  /** The dataset whose limit binds: the common cause for every receiver it blocks. */
+  limiting_dataset: string;
+  available_bytes: number | null;
+  required_bytes: number;
+  opened_at: string;
+  checked_at: string;
+  next_check_at: string;
+  failures: number;
 };
 
 export type FreshnessState = "fresh" | "not_yet_due" | "delayed" | "stale" | "disabled";
@@ -92,6 +108,8 @@ export type Freshness = {
   queue_allowance_seconds?: number;
   /** Past the base deadline but still inside the frozen queue allowance. */
   within_queue_budget?: boolean;
+  /** Dataset whose limit binds; set only while reason is destination_capacity. */
+  cause?: string | null;
 };
 
 export type Run = {

@@ -250,11 +250,9 @@ def _open_circuit(session: Session, dataset: str, verdict: Verdict, now: datetim
     return row
 
 
-async def admit(session: Session, task: Task, now: datetime,
-                cache: Optional[dict] = None) -> Decision:
+async def admit(session: Session, task: Task, now: datetime) -> Decision:
     """May this receiver start? Caller holds the admission lock.
 
-    `cache` (per dispatch pass) lets receivers of one dataset share a probe.
     Non-receivers and invalid destinations are not this module's concern and
     pass through (an invalid destination fails visibly in the run, as before).
     """
@@ -264,8 +262,6 @@ async def admit(session: Session, task: Task, now: datetime,
         dataset = None
     if dataset is None:
         return Decision(True, Verdict(True))
-    if cache is not None and dataset in cache:
-        return cache[dataset]
     now = due.aware(now)
     circuit = session.get(CapacityCircuit, dataset)
     recheck = timedelta(seconds=max(1, int(settings.capacity_recheck_seconds)))
@@ -276,10 +272,7 @@ async def admit(session: Session, task: Task, now: datetime,
         if next_check is not None and now < next_check <= now + recheck:
             verdict = Verdict(False, circuit.reason, circuit.limiting_dataset,
                               circuit.available_bytes, circuit.required_bytes)
-            decision = Decision(False, verdict, False, circuit)
-            if cache is not None:
-                cache[dataset] = decision
-            return decision
+            return Decision(False, verdict, False, circuit)
     verdict = await _probe(dataset, now)
     if verdict.ok:
         if circuit is not None:
@@ -290,8 +283,6 @@ async def admit(session: Session, task: Task, now: datetime,
         circuit = _open_circuit(session, dataset, verdict, now, circuit)
         decision = Decision(False, verdict, True, circuit)
     session.commit()
-    if cache is not None:
-        cache[dataset] = decision
     return decision
 
 

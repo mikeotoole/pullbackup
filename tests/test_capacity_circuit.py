@@ -250,6 +250,19 @@ async def test_a_blocked_receiver_does_not_block_unrelated_destinations_or_its_s
 
 
 @pytest.mark.asyncio
+async def test_an_rsync_task_is_never_probed_even_with_a_dataset_shaped_path(
+    sqlite_engine, tmp_path, clock, zfs, no_start
+):
+    src = make_source(sqlite_engine)
+    r = make_task(sqlite_engine, tmp_path, src, 0, clock.now)  # task_type rsync
+    put(sqlite_engine, r, local_path=f"{ROOT}/r")
+    full(zfs, "r")
+    due.reconcile_all()
+    assert len(await dispatch()) == 1  # not blocked by a "full" dataset it never writes
+    assert zfs.calls == []
+
+
+@pytest.mark.asyncio
 async def test_shared_parent_limit_blocks_every_receiver_below_it_with_one_cause(
     sqlite_engine, tmp_path, clock, zfs, no_start
 ):

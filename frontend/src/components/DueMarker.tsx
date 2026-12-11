@@ -21,18 +21,41 @@ const WAIT_REASONS: Record<string, string> = {
   destination_busy: "destination busy",
   capacity: "waiting for a free slot",
   task_active: "already running",
+  destination_capacity: "destination full",
 };
 
-export type DueView = { kind: "queued" | "retry" | "exhausted" | "blocked" | "incomplete"; text: string; title: string };
+const CAPACITY_REASONS: Record<string, string> = {
+  insufficient_capacity: "not enough free space to receive",
+  probe_missing: "capacity could not be read (no data)",
+  probe_unknown: "capacity could not be read (unknown value)",
+  probe_stale: "capacity reading too old to trust",
+  probe_timeout: "capacity check timed out",
+  probe_unavailable: "capacity check unavailable",
+};
+
+function capacityTitle(t: Task): string {
+  const c = t.capacity;
+  if (!c) return "the destination cannot receive; the backup stays owed and starts when capacity is proven";
+  const why = CAPACITY_REASONS[c.reason] ?? c.reason;
+  return `Blocked: ${why}. Limit set by ${c.limiting_dataset}. Not an attempt: the owed backup is kept and nothing was deleted. Next check ${c.next_check_at}.`;
+}
+
+export type DueView = { kind: "queued" | "retry" | "exhausted" | "blocked" | "incomplete" | "capacity"; text: string; title: string };
 
 /** What the row should say about retained work, or null when it owes nothing visible. */
 export function dueView(t: Task): DueView | null {
   switch (t.due_status) {
     case "due": {
       const why = t.wait_reason ? WAIT_REASONS[t.wait_reason] ?? t.wait_reason : "starting";
+      if (t.wait_reason === "destination_capacity") {
+        return { kind: "capacity", text: `blocked · ${why}`, title: capacityTitle(t) };
+      }
       return { kind: "queued", text: `queued · ${why}`, title: "a scheduled backup is owed and will start as soon as it can" };
     }
     case "retry":
+      if (t.wait_reason === "destination_capacity") {
+        return { kind: "capacity", text: `blocked · ${WAIT_REASONS.destination_capacity}`, title: capacityTitle(t) };
+      }
       return {
         kind: "retry",
         text: `retry ${relTime(t.retry_at ?? null)}${t.due_attempts ? ` · attempt ${t.due_attempts}` : ""}`,
@@ -53,7 +76,7 @@ export function dueView(t: Task): DueView | null {
 export function DueMarker({ task }: { task: Task }) {
   const view = dueView(task);
   if (!view) return null;
-  const bad = view.kind === "exhausted" || view.kind === "blocked" || view.kind === "incomplete";
+  const bad = view.kind === "exhausted" || view.kind === "blocked" || view.kind === "incomplete" || view.kind === "capacity";
   return (
     <span
       data-due-state={view.kind}

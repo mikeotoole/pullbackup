@@ -20,6 +20,7 @@ const REASONS: Record<string, string> = {
   retries_exhausted: "automatic retries used up",
   coverage_incomplete: "the last attempt finished incomplete (source files vanished); not retried automatically",
   blocked: "configuration invalid; edit the task",
+  destination_capacity: "the destination cannot receive (insufficient capacity); the backup is kept owed",
   last_attempt_failed: "the latest attempt failed",
   last_attempt_cancelled: "the latest attempt was cancelled",
   missed: "the scheduled backup did not run",
@@ -32,7 +33,8 @@ export type FreshnessView = { kind: "delayed" | "stale"; text: string; title: st
 export function freshnessView(t: Task): FreshnessView | null {
   const f: Freshness | null | undefined = t.freshness;
   if (!f || (f.state !== "delayed" && f.state !== "stale")) return null;
-  const why = REASONS[f.reason] ?? f.reason;
+  const base = REASONS[f.reason] ?? f.reason;
+  const why = f.reason === "destination_capacity" && f.cause ? `${base}; limit set by ${f.cause}` : base;
   const budget = f.queue_allowance_seconds ?? 0;
   const until = f.deadline_at ? ` (deadline ${f.deadline_at}${budget ? `, includes ${Math.round(budget / 60)} min queue allowance` : ""})` : "";
   if (f.state === "stale") {
