@@ -471,6 +471,17 @@ class TestQueueBlocker:
         b = blocker(sqlite_engine, waiter, clock)
         assert b["kind"] == "active_run" and [o["task_id"] for o in b["owners"]] == [owner]
 
+    def test_source_busy_owner_excludes_runs_on_other_sources(self, sqlite_engine, tmp_path, clock):
+        s1, s2 = make_source(sqlite_engine), make_source(sqlite_engine, "two")
+        owner = make_task(sqlite_engine, tmp_path, s1, 1, clock.now)
+        waiter = make_task(sqlite_engine, tmp_path, s1, 2, clock.now)
+        elsewhere = make_task(sqlite_engine, tmp_path, s2, 3, clock.now)
+        active(sqlite_engine, owner, clock.now - timedelta(minutes=5))
+        active(sqlite_engine, elsewhere, clock.now - timedelta(minutes=50))  # longer running, wrong source
+        owe(sqlite_engine, waiter, clock, status=due.DUE, wait_reason="source_busy")
+        b = blocker(sqlite_engine, waiter, clock)
+        assert [o["task_id"] for o in b["owners"]] == [owner] and b["owner_count"] == 1
+
     def test_global_slot_limit_lists_active_runs_bounded(self, sqlite_engine, tmp_path, clock):
         src = [make_source(sqlite_engine, f"s{i}") for i in range(8)]
         waiter = make_task(sqlite_engine, tmp_path, src[0], 0, clock.now)
@@ -499,6 +510,14 @@ class TestQueueBlocker:
         b = blocker(sqlite_engine, waiter, clock)
         assert b["kind"] == "queued_ahead" and b["owners"][0]["task_id"] == ahead
         assert b["owners"][0]["run_id"] is None and b["owners"][0]["elapsed_seconds"] is None
+
+    @pytest.mark.parametrize("reason", ["capacity", "task_active"])
+    def test_a_slot_or_self_wait_with_no_active_run_is_unknown_not_blank(self, sqlite_engine, tmp_path, clock, reason):
+        src = make_source(sqlite_engine)
+        waiter = make_task(sqlite_engine, tmp_path, src, 1, clock.now)
+        owe(sqlite_engine, waiter, clock, status=due.DUE, wait_reason=reason)
+        b = blocker(sqlite_engine, waiter, clock)
+        assert b is not None and b["kind"] == "unknown" and b["owners"] == [] and b["wait_reason"] == reason
 
     def test_unknown_owner_is_explicit(self, sqlite_engine, tmp_path, clock):
         src = make_source(sqlite_engine)
@@ -691,6 +710,9 @@ def test_frontend_fixture_is_the_real_producer_output(sqlite_engine, tmp_path, c
         # what this card produces and may hold secrets: never ship them in a fixture.
         shape["kuma_push_token"] = None
         shape["aux_args"] = shape["syncoid_extra_args"] = ""
+        # Paths are scrubbed too: a fixture must not carry a machine-specific
+        # (pytest tmp) or private path, and it must be byte-stable across runs.
+        shape["remote_path"] = shape["local_path"] = "scrubbed"
     doc = {
         "vocabulary": {
             "advisory_codes": list(advisories.CODES),

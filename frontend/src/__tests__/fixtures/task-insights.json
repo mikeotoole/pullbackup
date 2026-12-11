@@ -89,7 +89,7 @@
       "last_run_id": 1,
       "last_run_state": "running",
       "last_success_at": null,
-      "local_path": "cache/docker_remote/t1",
+      "local_path": "scrubbed",
       "missed_schedule": false,
       "monitoring": {
         "faults": [
@@ -114,7 +114,7 @@
       "queued": false,
       "quiet": false,
       "recursive": true,
-      "remote_path": "pool/t1",
+      "remote_path": "scrubbed",
       "retry_at": null,
       "source_id": 1,
       "syncoid_compress": "",
@@ -203,7 +203,7 @@
       "last_run_id": 3,
       "last_run_state": "failed",
       "last_success_at": "2026-10-31T12:40:30Z",
-      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2076/test_frontend_fixture_is_the_r0/local-2",
+      "local_path": "scrubbed",
       "missed_schedule": true,
       "monitoring": {
         "faults": [],
@@ -251,7 +251,7 @@
       "queued": true,
       "quiet": false,
       "recursive": true,
-      "remote_path": "/remote/2",
+      "remote_path": "scrubbed",
       "retry_at": null,
       "source_id": 1,
       "syncoid_compress": "",
@@ -305,7 +305,7 @@
       "last_run_id": null,
       "last_run_state": null,
       "last_success_at": null,
-      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2076/test_frontend_fixture_is_the_r0/local-9",
+      "local_path": "scrubbed",
       "missed_schedule": false,
       "monitoring": {
         "faults": [],
@@ -323,7 +323,7 @@
       "queued": false,
       "quiet": false,
       "recursive": true,
-      "remote_path": "/remote/9",
+      "remote_path": "scrubbed",
       "retry_at": null,
       "source_id": 1,
       "syncoid_compress": "",
