@@ -551,6 +551,32 @@ def validate_ssh_user(user: str) -> str:
     return user
 
 
+# The ONE snapshot family `prune_keep_hourly` ever touches, as a name prefix
+# under the destination ROOT dataset (`<dataset>@<prefix>`). Child datasets and
+# every other family are never matched. The settings lint reads this constant
+# and `prune_scope`, so what it warns about cannot drift from what pruning does.
+PRUNE_FAMILY_PREFIX = "zfs-auto-snap_hourly-"
+
+
+@dataclass(frozen=True)
+class PruneScope:
+    keep: int
+    family_prefix: str
+    covers_descendants: bool = False
+
+
+def prune_scope(task: Task) -> Optional[PruneScope]:
+    """What post-run pruning will do for `task`, or None when it will do nothing.
+
+    This is the runner's own decision (`_execute_run` calls it), not a
+    description of it: pruning runs only for a syncoid task with a retention
+    count, and only over `PRUNE_FAMILY_PREFIX` on the root destination dataset.
+    """
+    if task.task_type == "syncoid" and task.prune_keep_hourly:
+        return PruneScope(keep=task.prune_keep_hourly, family_prefix=PRUNE_FAMILY_PREFIX)
+    return None
+
+
 async def _prune_zfs_hourly(
     dataset: str, keep: int, log_path: Path, deadline: Optional[float] = None
 ) -> None:
@@ -579,7 +605,7 @@ async def _prune_zfs_hourly(
     except asyncio.CancelledError:
         await _shield_process_cleanup(proc)
         raise
-    prefix = f"{dataset}@zfs-auto-snap_hourly-"
+    prefix = f"{dataset}@{PRUNE_FAMILY_PREFIX}"
     snaps = [ln for ln in out.decode(errors="replace").splitlines() if ln.startswith(prefix)]
     excess = len(snaps) - keep
     with open(log_path, "ab") as logf:
@@ -990,7 +1016,7 @@ async def _execute_run(run_id: int) -> int:
             exit_code = -1
 
         # syncoid: optional snapshot prune on the destination dataset after a clean run
-        if task.task_type == "syncoid" and exit_code == 0 and task.prune_keep_hourly:
+        if prune_scope(task) is not None and exit_code == 0:
             try:
                 await _prune_zfs_hourly(
                     task.local_path, task.prune_keep_hourly, log_path, deadline

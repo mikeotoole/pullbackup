@@ -69,6 +69,10 @@ def scheduler_health(session: Session = Depends(get_session)):
     missed = [
         row.id for row in tasks_api.list_tasks(session) if row.missed_schedule
     ]
+    # Monitoring state per task, from the same projection the task list shows:
+    # an intentionally paused monitor (task disabled) is listed apart from a
+    # delivery or configuration fault, and `kuma_failures` below is unchanged.
+    monitors = {row.id: row.monitoring for row in tasks_api.list_tasks(session)}
     queued = [
         row.task_id
         for row in session.exec(select(TaskDue)).all()
@@ -90,6 +94,10 @@ def scheduler_health(session: Session = Depends(get_session)):
         "stale_task_ids": sorted(stale),
         # Kuma deliveries/configuration that are failing right now.
         "kuma_failures": kuma_sync.failures(),
+        "monitoring": {
+            "paused_task_ids": sorted(i for i, m in monitors.items() if m and m.state == "paused"),
+            "fault_task_ids": sorted(i for i, m in monitors.items() if m and m.state == "fault"),
+        },
     }
 
 

@@ -1,0 +1,375 @@
+{
+  "paused_task_id": 3,
+  "tasks": [
+    {
+      "advisories": [
+        {
+          "code": "syncoid_force_delete",
+          "evidence": {
+            "via": "syncoid_force_full"
+          },
+          "message": "syncoid is run with --force-delete. The option labelled \"force full\" is passed to syncoid as --force-delete: a diverged or pre-existing destination dataset can be destroyed and recreated from a full send, on every run while it stays set, not once. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "warning"
+        },
+        {
+          "code": "retention_descendants_not_pruned",
+          "evidence": {
+            "keep": 2
+          },
+          "message": "This task replicates child datasets, but retention prunes only the root destination dataset. Child dataset snapshots are never pruned by this setting. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "warning"
+        },
+        {
+          "code": "retention_other_families_not_pruned",
+          "evidence": {
+            "creates_sync_snapshots": false,
+            "keep": 2
+          },
+          "message": "Retention prunes only snapshots named zfs-auto-snap_hourly-* (the hourly family). Every other snapshot family, including ones syncoid creates itself, is kept indefinitely. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "warning"
+        },
+        {
+          "code": "schedule_same_slot_same_source",
+          "evidence": {
+            "peer_count": 1
+          },
+          "message": "1 other enabled task(s) on this source share this exact schedule. Runs on one source are serialized, so they queue behind each other. Staggering their start times does not guarantee more throughput: it only changes who waits. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "info"
+        },
+        {
+          "code": "demand_history_unknown",
+          "evidence": {
+            "samples": 0
+          },
+          "message": "No successful run is recorded for this task, so its service time cannot be compared with its cadence. This is unknown, not a pass. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "info"
+        }
+      ],
+      "archive": true,
+      "aux_args": "",
+      "bwlimit_kbps": null,
+      "capacity": null,
+      "compress": true,
+      "cron": "*/30 * * * *",
+      "delay_updates": true,
+      "delete": false,
+      "description": "",
+      "due_at": null,
+      "due_attempts": 0,
+      "due_coverage": null,
+      "due_error": null,
+      "due_queue_seq": null,
+      "due_status": null,
+      "enabled": true,
+      "exclude_patterns": "",
+      "freshness": {
+        "base_deadline_at": null,
+        "cause": null,
+        "deadline_at": null,
+        "kuma_status": null,
+        "last_success_at": null,
+        "last_success_run_id": null,
+        "last_success_started_at": null,
+        "occurrence_at": null,
+        "queue_allowance_seconds": 0,
+        "reason": "no_history",
+        "state": "not_yet_due",
+        "within_queue_budget": false
+      },
+      "id": 1,
+      "kuma_enabled": true,
+      "kuma_monitor_id": null,
+      "kuma_push_token": null,
+      "last_run_at": "2026-11-02T09:00:30",
+      "last_run_id": 1,
+      "last_run_state": "running",
+      "last_success_at": null,
+      "local_path": "cache/docker_remote/t1",
+      "missed_schedule": false,
+      "monitoring": {
+        "faults": [
+          {
+            "at": "2026-11-02T12:00:30+00:00",
+            "attempts": 3,
+            "error": "HTTP 502",
+            "kind": "push"
+          }
+        ],
+        "intentional_pause": false,
+        "state": "fault"
+      },
+      "name": "task-1",
+      "next_run": null,
+      "notify_matrix": false,
+      "notify_matrix_on_success": false,
+      "preserve_permissions": false,
+      "preserve_xattrs": false,
+      "prune_keep_hourly": 2,
+      "queue_blocker": null,
+      "queued": false,
+      "quiet": false,
+      "recursive": true,
+      "remote_path": "pool/t1",
+      "retry_at": null,
+      "source_id": 1,
+      "syncoid_compress": "",
+      "syncoid_extra_args": "",
+      "syncoid_force_full": true,
+      "syncoid_no_sync_snap": true,
+      "syncoid_recursive": true,
+      "task_type": "syncoid",
+      "times": true,
+      "use_sudo": false,
+      "wait_reason": null
+    },
+    {
+      "advisories": [
+        {
+          "code": "rsync_times_not_preserved",
+          "evidence": {},
+          "message": "Modification times are not preserved (no -t / -a in the command). Without them rsync cannot tell an unchanged file from a changed one by time and size, so files can be re-copied on every run. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "warning"
+        },
+        {
+          "code": "rsync_links_not_copied",
+          "evidence": {},
+          "message": "Symbolic links are not copied (no -l / -a in the command): they are skipped, so a restore will not contain them. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "warning"
+        },
+        {
+          "code": "schedule_same_slot_same_source",
+          "evidence": {
+            "peer_count": 1
+          },
+          "message": "1 other enabled task(s) on this source share this exact schedule. Runs on one source are serialized, so they queue behind each other. Staggering their start times does not guarantee more throughput: it only changes who waits. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "info"
+        },
+        {
+          "code": "cadence_shorter_than_service",
+          "evidence": {
+            "cadence_seconds": 1800,
+            "longest_success_seconds": 2400,
+            "samples": 1
+          },
+          "message": "The longest of this task's recent successful runs took at least as long as its schedule interval, so runs overlap their next due time and the backlog cannot clear. The setting is unchanged; this is shown so the effect is not a surprise.",
+          "preserved": true,
+          "severity": "warning"
+        }
+      ],
+      "archive": false,
+      "aux_args": "",
+      "bwlimit_kbps": null,
+      "capacity": null,
+      "compress": true,
+      "cron": "*/30 * * * *",
+      "delay_updates": true,
+      "delete": false,
+      "description": "",
+      "due_at": "2026-11-02T11:50:30",
+      "due_attempts": 0,
+      "due_coverage": null,
+      "due_error": null,
+      "due_queue_seq": 0,
+      "due_status": "due",
+      "enabled": true,
+      "exclude_patterns": "",
+      "freshness": {
+        "base_deadline_at": "2026-10-31T12:55:00Z",
+        "cause": null,
+        "deadline_at": "2026-10-31T12:55:00Z",
+        "kuma_status": "down",
+        "last_success_at": "2026-10-31T12:40:30Z",
+        "last_success_run_id": 3,
+        "last_success_started_at": "2026-10-31T12:00:30Z",
+        "occurrence_at": "2026-10-31T12:30:00Z",
+        "queue_allowance_seconds": 0,
+        "reason": "queued",
+        "state": "stale",
+        "within_queue_budget": false
+      },
+      "id": 2,
+      "kuma_enabled": false,
+      "kuma_monitor_id": null,
+      "kuma_push_token": null,
+      "last_run_at": "2026-11-02T11:00:30",
+      "last_run_id": 2,
+      "last_run_state": "failed",
+      "last_success_at": "2026-10-31T12:40:30Z",
+      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2075/test_frontend_fixture_is_the_r0/local-2",
+      "missed_schedule": true,
+      "monitoring": {
+        "faults": [],
+        "intentional_pause": false,
+        "state": "not_configured"
+      },
+      "name": "task-2",
+      "next_run": null,
+      "notify_matrix": false,
+      "notify_matrix_on_success": false,
+      "preserve_permissions": false,
+      "preserve_xattrs": false,
+      "prune_keep_hourly": null,
+      "queue_blocker": {
+        "circuit": null,
+        "kind": "active_run",
+        "owner_count": 1,
+        "owners": [
+          {
+            "capacity_state": null,
+            "elapsed_seconds": 10800,
+            "failure_state": null,
+            "over_typical": null,
+            "run_id": 1,
+            "run_state": "running",
+            "started_at": "2026-11-02T09:00:30Z",
+            "task_id": 1,
+            "task_name": "task-1",
+            "typical_max_seconds": null
+          }
+        ],
+        "queued_for_seconds": 600,
+        "recovery_point": {
+          "age_seconds": 170400,
+          "finished_at": "2026-10-31T12:40:30Z",
+          "run_id": 3,
+          "state": "known"
+        },
+        "wait_reason": "source_busy"
+      },
+      "queued": true,
+      "quiet": false,
+      "recursive": true,
+      "remote_path": "/remote/2",
+      "retry_at": null,
+      "source_id": 1,
+      "syncoid_compress": "",
+      "syncoid_extra_args": "",
+      "syncoid_force_full": false,
+      "syncoid_no_sync_snap": true,
+      "syncoid_recursive": true,
+      "task_type": "rsync",
+      "times": false,
+      "use_sudo": false,
+      "wait_reason": "source_busy"
+    },
+    {
+      "advisories": [],
+      "archive": true,
+      "aux_args": "",
+      "bwlimit_kbps": null,
+      "capacity": null,
+      "compress": true,
+      "cron": "* * * * *",
+      "delay_updates": true,
+      "delete": false,
+      "description": "",
+      "due_at": null,
+      "due_attempts": 0,
+      "due_coverage": null,
+      "due_error": null,
+      "due_queue_seq": null,
+      "due_status": null,
+      "enabled": false,
+      "exclude_patterns": "",
+      "freshness": {
+        "base_deadline_at": null,
+        "cause": null,
+        "deadline_at": null,
+        "kuma_status": null,
+        "last_success_at": null,
+        "last_success_run_id": null,
+        "last_success_started_at": null,
+        "occurrence_at": null,
+        "queue_allowance_seconds": 0,
+        "reason": "disabled",
+        "state": "disabled",
+        "within_queue_budget": false
+      },
+      "id": 3,
+      "kuma_enabled": true,
+      "kuma_monitor_id": 3,
+      "kuma_push_token": null,
+      "last_run_at": null,
+      "last_run_id": null,
+      "last_run_state": null,
+      "last_success_at": null,
+      "local_path": "/Volumes/FactoryScratch/tmp/pytest-of-mikeo/pytest-2075/test_frontend_fixture_is_the_r0/local-9",
+      "missed_schedule": false,
+      "monitoring": {
+        "faults": [],
+        "intentional_pause": true,
+        "state": "paused"
+      },
+      "name": "task-9",
+      "next_run": null,
+      "notify_matrix": false,
+      "notify_matrix_on_success": false,
+      "preserve_permissions": false,
+      "preserve_xattrs": false,
+      "prune_keep_hourly": null,
+      "queue_blocker": null,
+      "queued": false,
+      "quiet": false,
+      "recursive": true,
+      "remote_path": "/remote/9",
+      "retry_at": null,
+      "source_id": 1,
+      "syncoid_compress": "",
+      "syncoid_extra_args": "",
+      "syncoid_force_full": false,
+      "syncoid_no_sync_snap": true,
+      "syncoid_recursive": true,
+      "task_type": "rsync",
+      "times": true,
+      "use_sudo": false,
+      "wait_reason": null
+    }
+  ],
+  "vocabulary": {
+    "advisory_codes": [
+      "syncoid_force_delete",
+      "retention_ignored",
+      "retention_descendants_not_pruned",
+      "retention_other_families_not_pruned",
+      "rsync_times_not_preserved",
+      "rsync_links_not_copied",
+      "rsync_directories_not_copied",
+      "argv_unverifiable",
+      "schedule_invalid",
+      "schedule_dom_and_dow",
+      "schedule_same_slot_same_source",
+      "cadence_shorter_than_service",
+      "source_demand_exceeds_cycle",
+      "demand_history_unknown"
+    ],
+    "blocker_kinds": [
+      "active_run",
+      "queued_ahead",
+      "slot_limit",
+      "self",
+      "capacity_circuit",
+      "unknown"
+    ],
+    "monitoring_states": [
+      "not_configured",
+      "active",
+      "paused",
+      "fault"
+    ],
+    "wait_reasons": [
+      "source_busy",
+      "destination_busy",
+      "capacity",
+      "task_active",
+      "destination_capacity"
+    ]
+  }
+}

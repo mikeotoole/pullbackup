@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Mike O'Toole
 import logging
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Union
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
@@ -12,6 +12,9 @@ from ..config import settings
 from ..db import get_session
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
 from ..services import cadence, dispatcher, due, freshness, fs, kuma, kuma_sync, scheduler
+from ..services import advisories as advisories_svc
+from ..services import monitoring as monitoring_svc
+from ..services import queue_blocker as queue_blocker_svc
 from ..services import capacity as capacity_svc
 from ..services.runner import (
     admit_run,
@@ -139,7 +142,81 @@ class TaskOut(TaskFields):
     # The ONE successful-backup freshness projection (services/freshness.py),
     # shared with the UI and the Kuma pushes. Never recomputed elsewhere.
     freshness: Optional["FreshnessOut"] = None
+    # Read-only explanations (services/advisories, queue_blocker, monitoring).
+    # They describe; nothing here changes a setting, a deadline or an admission.
+    advisories: list["AdvisoryOut"] = []
+    queue_blocker: Optional["QueueBlockerOut"] = None
+    monitoring: Optional["MonitoringOut"] = None
 
+
+class AdvisoryOut(BaseModel):
+    code: str
+    severity: str
+    message: str
+    evidence: dict[str, Union[str, int, bool, None]] = {}
+    preserved: bool = True
+
+
+class FailureStateOut(BaseModel):
+    due_status: str
+    attempts: int = 0
+    last_failure_cause: Optional[str] = None
+
+
+class CapacityStateOut(BaseModel):
+    reason: str
+    limiting_dataset: str
+
+
+class BlockerOwnerOut(BaseModel):
+    task_id: int
+    task_name: str
+    run_id: Optional[int] = None
+    run_state: Optional[str] = None
+    started_at: Optional[datetime] = None
+    elapsed_seconds: Optional[int] = None
+    typical_max_seconds: Optional[int] = None
+    over_typical: Optional[bool] = None
+    failure_state: Optional[FailureStateOut] = None
+    capacity_state: Optional[CapacityStateOut] = None
+
+
+class BlockerCircuitOut(BaseModel):
+    reason: str
+    limiting_dataset: str
+    available_bytes: Optional[int] = None
+    required_bytes: int = 0
+    next_check_at: datetime
+
+
+class RecoveryPointOut(BaseModel):
+    state: str
+    run_id: Optional[int] = None
+    finished_at: Optional[datetime] = None
+    age_seconds: Optional[int] = None
+
+
+class QueueBlockerOut(BaseModel):
+    kind: str
+    wait_reason: str
+    queued_for_seconds: int
+    owners: list[BlockerOwnerOut] = []
+    owner_count: int = 0
+    circuit: Optional[BlockerCircuitOut] = None
+    recovery_point: RecoveryPointOut
+
+
+class MonitoringFaultOut(BaseModel):
+    kind: str
+    error: Optional[str] = None
+    attempts: int = 0
+    at: Optional[str] = None
+
+
+class MonitoringOut(BaseModel):
+    state: str
+    intentional_pause: bool = False
+    faults: list[MonitoringFaultOut] = []
 
 class FreshnessOut(BaseModel):
     state: str
@@ -175,6 +252,11 @@ def _due_fields(session: Session, t: Task) -> dict:
     row = session.get(TaskDue, t.id)
     f = freshness.project_task(session, t)
     out: dict = {"last_success_at": f.last_success_at, "freshness": FreshnessOut(**f.as_dict())}
+    out["advisories"] = [AdvisoryOut(**a.as_dict()) for a in advisories_svc.lint_task(session, t)]
+    out["monitoring"] = MonitoringOut(**monitoring_svc.project(t))
+    blocker = queue_blocker_svc.describe(session, t)
+    if blocker is not None:
+        out["queue_blocker"] = QueueBlockerOut(**blocker)
     blocked = capacity_svc.circuit_for(session, t)
     if blocked is not None:
         out["capacity"] = CapacityOut(**blocked.model_dump())
