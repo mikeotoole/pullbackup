@@ -95,7 +95,7 @@ def fatal_receive_pattern(tool: str) -> Optional[re.Pattern]:
     return FATAL_RECEIVE.get(tool)
 
 
-def fatal_receive(tool: str, cleanup_proven: bool) -> Diagnostic:
+def fatal_receive(tool: str, cleanup_proven: bool) -> "Diagnostic":
     """The diagnosis of a run the runner ended on a proven fatal receive error."""
     tail = (
         "process group terminated"
