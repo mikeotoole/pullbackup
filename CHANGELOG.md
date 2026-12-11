@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A read-only, deterministic snapshot-retention **planner**
+  (`pullbackup.services.retention`): explicit named snapshot families, UTC
+  hourly/daily/weekly windows, recursive descendants, and default-deny
+  protection of common bases/GUIDs, holds, clones, resumable receives and the
+  newest restorable versions. Missing, stale or unenumerated inventory blocks
+  the whole plan. It performs no deletion and is not wired to the runner;
+  `_prune_zfs_hourly` is unchanged. See `docs/retention-planner.md`.
+
 ### Fixed
 
 - Uptime Kuma now reflects whether the newest *successful* backup is fresh,

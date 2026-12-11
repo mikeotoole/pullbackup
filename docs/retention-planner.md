@@ -1,0 +1,68 @@
+# Snapshot retention planner (dry-run only)
+
+`backend/pullbackup/services/retention.py` is the first deliverable of the
+lineage-safe retention fix. It **plans**; it deletes nothing, is not called by
+the runner, and the old `runner._prune_zfs_hourly` is unchanged.
+
+## Why
+
+`_prune_zfs_hourly` lists snapshots recursively but keeps only names that start
+with the task root's exact `zfs-auto-snap_hourly-` prefix. Child datasets and
+every other real snapshot family are therefore invisible to it, it knows
+nothing about lineage (a common base the next incremental send needs, holds,
+clones, a resumable receive), and it runs only after a successful transfer.
+
+## Policy
+
+A `RetentionPolicy` names its snapshot families explicitly. Each `FamilyRule`
+has a name, a name prefix and how many UTC buckets to keep (`hourly`, `daily`,
+`weekly`; weeks are Monday-aligned). The newest snapshot of the family in each
+kept bucket represents it. The longest matching prefix wins. `min_restorable`
+(at least 1) newest snapshots of each family present in a dataset are always
+protected. `DEFAULT_POLICY` names no family, so nothing is a candidate under
+it; `legacy_hourly_policy(n)` expresses today's single family as a value.
+There is no enable flag: every plan states `execution_enabled: false`.
+
+## Inputs
+
+Callers supply a destination `Inventory` and a source `Inventory` (the lineage),
+each a bounded, read-once snapshot of datasets, snapshots (GUID, creation,
+holds, clones, advisory `used`) and per-dataset receive state, stamped with a
+capture time, a completeness flag and the set of datasets expected beneath the
+root. Nothing here reads storage; the planner takes an injected `now`.
+
+## Verdicts
+
+A snapshot is a **candidate** only if nothing protects it and no window keeps
+it. Protections (default-deny): `unknown_family`, `held`, `holds_unknown`,
+`clone_origin`, `clones_unknown`, `guid_unknown`, `guid_duplicate`,
+`creation_unknown`, `future_dated`, `receive_resumable`,
+`receive_state_unknown`, `lineage_unknown` (no source counterpart),
+`no_common_base`, `common_base` (newest GUID present on both sides) and
+`recent_restorable`.
+
+The whole plan is **blocked** (zero candidates) on: a missing, stale,
+future-stamped or incomplete inventory, a missing descendant expectation, an
+unenumerated descendant, a dataset outside the root, a snapshot listed under
+the wrong dataset, or an enumeration over `max_datasets`/`max_snapshots`.
+Enumeration reads at most the bound plus one item.
+
+## Status and reclaim
+
+Status is `planned`, `nothing_to_plan` or `blocked`: a maintenance vocabulary
+disjoint from run states, with no transfer-success signal; a blocked or failed
+plan can never renew a backup's freshness. Snapshots share blocks, so
+per-candidate `advisory_unique_bytes` is shown as reported and never summed;
+`reclaim.guaranteed_bytes` is always `null`.
+
+## Plan identity
+
+`plan.to_dict()` is canonical (sorted) and carries `digest`, the sha256 of the
+canonical JSON of everything else (policy, `now`, both inventory digests,
+blockers and verdicts). Input order never changes it. `verify_plan_dict` checks
+a stored plan.
+
+## Not included
+
+A destructive executor, the production policy, any wiring into the runner and
+any enabling of broader retention need a later, exact approval.

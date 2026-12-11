@@ -17,7 +17,7 @@ import json
 import os
 import random
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pullbackup.models import RunState
@@ -181,10 +181,16 @@ def test_daily_window_boundaries():
 def test_weekly_window_boundaries_are_monday_aligned():
     assert datetime.fromtimestamp(NOW, timezone.utc).weekday() == 0  # premise of the fixture
     WS = NOW // DAY * DAY  # Monday 00:00 UTC
-    snaps = [at("w0", WS + 1, D), at("w1_start", WS - 7 * DAY, D), at("w2_end", WS - 7 * DAY - 1, D)]
-    dest = inv(ROOT, [ds(ROOT, snaps)])
-    got = {n for _, n in candidates(plan_of(dest, mirror(dest), policy(families=(FamilyRule("weekly", D, weekly=2),))))}
-    assert got == {D + "w2_end"}
+    pol = policy(families=(FamilyRule("weekly", D, weekly=2),))
+
+    def got(snaps):
+        dest = inv(ROOT, [ds(ROOT, snaps)])
+        return {n for _, n in candidates(plan_of(dest, mirror(dest), pol))}
+
+    # start edge: the previous Monday 00:00 is in the last kept week, the second before is not
+    assert got([at("w0", WS + 1, D), at("w1_start", WS - 7 * DAY, D), at("w2_end", WS - 7 * DAY - 1, D)]) == {D + "w2_end"}
+    # end edge: Sunday 23:59:59 belongs to the PREVIOUS week (it represents it, Monday 00:00 does not share it)
+    assert got([at("w0", WS + 1, D), at("sun", WS - 1, D), at("mon_prev", WS - 7 * DAY, D)]) == {D + "mon_prev"}
 
 
 @pytest.mark.parametrize("now_off", [0, 1, HOUR - 1, HOUR, DAY - 1, 7 * DAY])
@@ -547,7 +553,14 @@ def test_digest_binds_policy_inputs_and_now():
     base = plan_of(dest, src)
     assert plan_of(dest, src, policy(min_restorable=2)).digest != base.digest
     assert plan_of(dest, src, policy(families=(FamilyRule("hourly", H, hourly=4),))).digest != base.digest
+    # policy fields that change no verdict still change the digest
+    assert plan_of(dest, src, policy(max_snapshots=999)).digest != base.digest
+    assert plan_of(dest, src, policy(max_inventory_age=timedelta(hours=2))).digest != base.digest
     assert plan_of(dest, src, now=NOW + 1).digest != base.digest
+    # inventory facts that change no verdict (capture time, advisory used) still change the digest
+    assert plan_of(inv(ROOT, dest.datasets, NOW - 5, expected=dest.expected_datasets), src).digest != base.digest
+    bumped = [DI(d.name, tuple(S(s.dataset, s.name, s.guid, s.creation, s.holds, s.clones, 7) if s.name == "manual" else s for s in d.snapshots), d.resumable) for d in dest.datasets]
+    assert plan_of(inv(ROOT, bumped, expected=dest.expected_datasets), src).digest != base.digest
     changed = inv(ROOT, [ds(d.name, d.snapshots[:-1] if d.name == ROOT else d.snapshots) for d in dest.datasets], expected=dest.expected_datasets)
     assert plan_of(changed, src).digest != base.digest
 
