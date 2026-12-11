@@ -637,6 +637,17 @@ _GONE = lambda n: f"echo \"cannot open '{n}': dataset does not exist\" >&2\n"  #
         ("two missing proven", "printf 'cache\\t900\\t1\\t1\\t-\\t-\\t0\\t0\\n'\n"
          + _GONE(ROOT) + _GONE(f"{ROOT}/a") + "exit 1\n", True),
         ("all present, clean exit", _ROWS + _ROW_A, True),
+        # mixed diagnostics: any line that is not a does-not-exist line for a tail name vetoes
+        ("tail proven plus unknown I/O diagnostic", _ROWS + _GONE(f"{ROOT}/a")
+         + "echo 'internal error: Input/output error' >&2\nexit 1\n", False),
+        ("tail proven plus error on present ancestor", _ROWS + _GONE(f"{ROOT}/a")
+         + f"echo \"cannot open '{ROOT}': I/O error\" >&2\nexit 1\n", False),
+        ("tail name has two diagnostics", _ROWS + _GONE(f"{ROOT}/a")
+         + f"echo \"cannot open '{ROOT}/a': permission denied\" >&2\nexit 1\n", False),
+        ("does-not-exist line with suffix", _ROWS
+         + f"echo \"cannot open '{ROOT}/a': dataset does not exist (extra)\" >&2\nexit 1\n", False),
+        ("proven line for a name outside the tail", _ROWS + _GONE(f"{ROOT}/a") + _GONE("cache")
+         + "exit 1\n", False),
     ],
 )
 async def test_missing_chain_entries_are_admitted_only_with_proof_of_absence(

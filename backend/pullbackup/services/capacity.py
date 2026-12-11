@@ -33,6 +33,7 @@ Contract (every line is held by tests/test_capacity_circuit.py):
 import asyncio
 import logging
 import os
+import re
 import signal
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -170,6 +171,9 @@ def _int(value: str) -> Optional[int]:
     return int(value)
 
 
+_GONE_LINE = re.compile(r"cannot open '([^']+)': dataset does not exist")
+
+
 async def zfs_probe(chain: tuple, timeout: float) -> ProbeResult:
     """One bounded read-only `zfs list` for the chain. Never mutates anything."""
     proc = await asyncio.create_subprocess_exec(
@@ -210,14 +214,21 @@ async def zfs_probe(chain: tuple, timeout: float) -> ProbeResult:
     # A missing name is a not-yet-created receive target only when the missing
     # names are the TAIL of the chain and zfs said "does not exist" for each.
     tail = tuple(chain[len(chain) - len(missing):])
-    gone = {
-        line.split("'")[1]
-        for line in err.decode(errors="replace").splitlines()
-        if line.startswith("cannot open '") and line.endswith(": dataset does not exist")
-        and line.count("'") == 2
-    }
+    gone: set[str] = set()
+    clean = True
+    for line in err.decode(errors="replace").splitlines():
+        if not line.strip():
+            continue
+        match = _GONE_LINE.fullmatch(line)
+        if match is None or match.group(1) not in tail:
+            clean = False  # any other diagnostic vetoes the whole answer
+            break
+        gone.add(match.group(1))
     contiguous = tuple(missing) == tail
-    unproven = frozenset(name for name in missing if not (contiguous and proc.returncode and name in gone))
+    unproven = frozenset(
+        name for name in missing
+        if not (clean and contiguous and proc.returncode and name in gone)
+    )
     return ProbeResult(stats, due._now(), unproven)
 
 
