@@ -162,7 +162,7 @@ async def test_healthy_quiet_and_slow_transfer_is_not_killed(
     verbatim (a file NAMED like the error) is not proof either."""
     use_timeout(monkeypatch, 600)
     (task,) = create_source_tasks(sqlite_engine, count=1)
-    release_file, child_pid_file = stub("rsync", "healthy", stdout=RSYNC_FATAL, lead=1.0)
+    release_file, child_pid_file = stub("rsync", "healthy", stdout=RSYNC_FATAL, lead=0.3)
 
     async def never(proc):  # pragma: no cover - failing is the point
         raise AssertionError("a healthy run must not reach the fatal reap")
@@ -173,7 +173,7 @@ async def test_healthy_quiet_and_slow_transfer_is_not_killed(
     )
     await wait_for_child_pid(child_pid_file)
     try:
-        await asyncio.sleep(2.0)  # past the stdout line and a quiet stretch
+        await asyncio.sleep(runner.FATAL_EXIT_GRACE_SECONDS + 2.0)  # past line, grace, quiet
         with Session(sqlite_engine) as session:
             assert session.get(Run, run_id).state == RunState.running
         assert captured["process"].returncode is None
