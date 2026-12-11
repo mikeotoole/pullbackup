@@ -44,9 +44,10 @@ from typing import Iterable, Optional
 from sqlmodel import Session, select
 
 from ..models import Run, RunState, Task, TaskDue
-from . import cadence, due
+from . import cadence, capacity, due
 
 # States of the projection.
+CAPACITY_REASON = capacity.WAIT_REASON  # "destination_capacity"
 FRESH = "fresh"
 NOT_YET_DUE = "not_yet_due"
 DELAYED = "delayed"
@@ -116,6 +117,8 @@ class Freshness:
     base_deadline_at: Optional[datetime] = None
     queue_allowance_seconds: int = 0
     within_queue_budget: bool = False
+    # Dataset whose limit binds, only while reason == destination_capacity.
+    cause: Optional[str] = None
 
     def as_dict(self) -> dict:
         return {
@@ -130,6 +133,7 @@ class Freshness:
             "base_deadline_at": self.base_deadline_at,
             "queue_allowance_seconds": self.queue_allowance_seconds,
             "within_queue_budget": self.within_queue_budget,
+            "cause": self.cause,
         }
 
 
@@ -194,6 +198,8 @@ def project(
     queue_allowance_seconds: Optional[int] = None,
     queue_allowance_for: Optional[datetime] = None,
     attempts: int = 0,
+    wait_reason: str = "",
+    capacity_cause: Optional[str] = None,
 ) -> Freshness:
     """The projection. Pure: every input is a value the caller read."""
     now = _aware(now)
@@ -248,16 +254,18 @@ def project(
     reason = _owed_reason(
         first, due_status, active_run, latest_attempt,
         default="never_succeeded" if last_success is None else "missed",
-        due_coverage=due_coverage,
+        due_coverage=due_coverage, wait_reason=wait_reason,
     )
+    # The common cause is shown only while the reason IS the capacity block.
+    cause = capacity_cause if reason == CAPACITY_REASON else None
     if now <= deadline:
         if reason in ("never_succeeded", "missed"):
             reason = "awaiting_start"
-        return Freshness(DELAYED, reason, KUMA_STATUS[DELAYED], first, deadline, **identity, **audit)
-    return Freshness(STALE, reason, KUMA_STATUS[STALE], first, deadline, **identity, **audit)
+        return Freshness(DELAYED, reason, KUMA_STATUS[DELAYED], first, deadline, **identity, **audit, cause=cause)
+    return Freshness(STALE, reason, KUMA_STATUS[STALE], first, deadline, **identity, **audit, cause=cause)
 
 
-def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default, due_coverage="") -> str:
+def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default, due_coverage="", wait_reason="") -> str:
     """Why an owed backup has not been delivered. Evidence only: never changes state."""
     if due_status == due.BLOCKED:
         return DUE_STATUS_REASON[due.BLOCKED]
@@ -265,6 +273,8 @@ def _owed_reason(occurrence, due_status, active_run, latest_attempt, *, default,
         if due_coverage:
             return "coverage_incomplete"
         return DUE_STATUS_REASON[due.EXHAUSTED]
+    if due_status in (due.DUE, due.RETRY) and wait_reason == CAPACITY_REASON and not active_run:
+        return CAPACITY_REASON
     if active_run or due_status == due.DISPATCHED:
         return DUE_STATUS_REASON[due.DISPATCHED]
     if due_status == due.RETRY:
@@ -317,6 +327,7 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         .order_by(Run.started_at.desc())
     ).first()
     row = session.get(TaskDue, task.id)
+    blocked = capacity.circuit_for(session, task)
     return project(
         cron=task.cron,
         enabled=task.enabled,
@@ -331,4 +342,6 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         queue_allowance_seconds=None if row is None else row.queue_grace_seconds,
         queue_allowance_for=None if row is None else row.queue_grace_for,
         attempts=0 if row is None else (row.attempts or 0),
+        wait_reason="" if row is None else (row.wait_reason or ""),
+        capacity_cause=None if blocked is None else blocked.limiting_dataset,
     )

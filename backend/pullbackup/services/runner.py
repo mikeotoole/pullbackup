@@ -230,6 +230,13 @@ async def admit_run(task_id: int) -> RunAdmission:
             if active_source:
                 return RunAdmission(accepted=False, reason="source_active")
 
+            # A manual run is not a way around the capacity circuit: it would
+            # only fail the same receive (or fill the pool further).
+            from . import capacity, due
+            decision = await capacity.admit(session, task, due._now())
+            if not decision.ok:
+                return RunAdmission(accepted=False, reason=capacity.WAIT_REASON)
+
             run = _new_pending_run(session, task)
             return RunAdmission(accepted=True, run_id=run.id)
 

@@ -173,6 +173,15 @@ class Settings(BaseSettings):
     db_filename: str = "pullback.db"
     dest_roots: str = "/mnt/dest/backups"
     zfs_dest_roots: str = ""
+    # Receive-capacity admission (services/capacity.py). A syncoid receiver
+    # starts only when a FRESH read-only probe proves its dataset (and every
+    # parent) can take at least this many bytes; the probe is bounded by the
+    # timeout, trusted for max_age, and an open circuit is rechecked no more
+    # often than every recheck seconds. Anything unproven blocks that receiver.
+    capacity_min_free_bytes: int = 1 << 30
+    capacity_probe_timeout_seconds: int = 10
+    capacity_probe_max_age_seconds: int = 60
+    capacity_recheck_seconds: int = 300
     # How many runs may execute at once. Bounded on purpose: the disks and the
     # uplink are shared, so unbounded parallel rsync/syncoid would thrash both.
     # Destination exclusion is enforced separately in the runner, so raising

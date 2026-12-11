@@ -41,7 +41,7 @@ from sqlmodel import Session, select
 from ..config import settings
 
 from ..models import Run, RunState, Source, Task, TaskDue
-from . import cadence, due, freshness, fs, runner
+from . import cadence, capacity, due, freshness, fs, runner
 
 log = logging.getLogger(__name__)
 
@@ -165,6 +165,7 @@ async def dispatch_due() -> list[int]:
             )
             claimed_sources: set[int] = set()
             claimed_dests: list[tuple[str, ...]] = []
+            capacity_cache: dict = {}
             for row in rows:
                 if row.status != due.DISPATCHED:
                     owner = session.get(Task, row.task_id)
@@ -207,6 +208,21 @@ async def dispatch_due() -> list[int]:
                     reason = "destination_busy"
                 elif count >= limit:
                     reason = "capacity"
+
+                if reason is None:
+                    # Last gate, and only for work that would otherwise START:
+                    # can the destination dataset actually receive? A blocked
+                    # receiver stays DEBT (same row, no run, no attempt) and,
+                    # unlike a busy peer, claims NO scope: it cannot start, so
+                    # it must not hold its source or destination against
+                    # unrelated work.
+                    decision = await capacity.admit(session, task, now, capacity_cache)
+                    if not decision.ok:
+                        if row.wait_reason != capacity.WAIT_REASON:
+                            row.wait_reason = capacity.WAIT_REASON
+                            row.updated_at = now
+                            session.add(row)
+                        continue
 
                 if reason is not None:
                     # An older blocked row keeps its scopes against younger ones.

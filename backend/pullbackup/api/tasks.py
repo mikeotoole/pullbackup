@@ -12,6 +12,7 @@ from ..config import settings
 from ..db import get_session
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
 from ..services import cadence, dispatcher, due, freshness, fs, kuma, kuma_sync, scheduler
+from ..services import capacity as capacity_svc
 from ..services.runner import (
     admit_run,
     lifecycle_mutation_lock,
@@ -133,6 +134,8 @@ class TaskOut(TaskFields):
     due_error: Optional[str] = None
     due_coverage: Optional[str] = None
     last_success_at: Optional[datetime] = None
+    # Open receive-capacity circuit blocking this task (services/capacity.py).
+    capacity: Optional["CapacityOut"] = None
     # The ONE successful-backup freshness projection (services/freshness.py),
     # shared with the UI and the Kuma pushes. Never recomputed elsewhere.
     freshness: Optional["FreshnessOut"] = None
@@ -150,6 +153,19 @@ class FreshnessOut(BaseModel):
     base_deadline_at: Optional[datetime] = None
     queue_allowance_seconds: int = 0
     within_queue_budget: bool = False
+    cause: Optional[str] = None
+
+
+class CapacityOut(BaseModel):
+    dataset: str
+    reason: str
+    limiting_dataset: str
+    available_bytes: Optional[int] = None
+    required_bytes: int = 0
+    opened_at: datetime
+    checked_at: datetime
+    next_check_at: datetime
+    failures: int = 0
 
 
 TaskOut.model_rebuild()
@@ -159,6 +175,9 @@ def _due_fields(session: Session, t: Task) -> dict:
     row = session.get(TaskDue, t.id)
     f = freshness.project_task(session, t)
     out: dict = {"last_success_at": f.last_success_at, "freshness": FreshnessOut(**f.as_dict())}
+    blocked = capacity_svc.circuit_for(session, t)
+    if blocked is not None:
+        out["capacity"] = CapacityOut(**blocked.model_dump())
     if row is None:
         return out
     out.update(
@@ -390,6 +409,8 @@ async def run_now(task_id: int, bg: BackgroundTasks, session: Session = Depends(
         raise HTTPException(404)
     admission = await admit_run(task_id)
     if not admission.accepted:
+        if admission.reason == "destination_capacity":
+            raise HTTPException(409, "the destination has insufficient receive capacity; the backup stays owed and will start when capacity is proven")
         scope = "task" if admission.reason == "task_active" else "source"
         raise HTTPException(409, f"a run is already pending or running for this {scope}")
     start_admitted_run(admission.accepted_run_id())

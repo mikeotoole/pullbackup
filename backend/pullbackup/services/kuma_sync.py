@@ -138,7 +138,8 @@ def message_for(f: freshness.Freshness) -> str:
     """Operator-facing push text. Identity of the last success, no secrets."""
     when = "never" if f.last_success_at is None else f.last_success_at.isoformat()
     run = "-" if f.last_success_run_id is None else f.last_success_run_id
-    return f"{f.state}: {f.reason}; last success run {run} finished {when}"
+    text = f"{f.state}: {f.reason}; last success run {run} finished {when}"
+    return text if not f.cause else f"{text}; cause {f.cause}"
 
 
 async def sync_task(

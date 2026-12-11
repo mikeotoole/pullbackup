@@ -162,3 +162,24 @@ class TaskDue(SQLModel, table=True):
     # Nothing re-writes it for the same occurrence.
     queue_grace_seconds: int = 0
     queue_grace_for: Optional[datetime] = None
+
+
+class CapacityCircuit(SQLModel, table=True):
+    """An OPEN receive-capacity circuit for one destination dataset.
+
+    Present only while the receiver is blocked (services/capacity.py). Deleted
+    by a proven probe. Holds no debt: the owed occurrence stays in `TaskDue`.
+    """
+
+    dataset: str = Field(primary_key=True)
+    # insufficient_capacity | probe_missing | probe_unknown | probe_stale |
+    # probe_timeout | probe_unavailable
+    reason: str
+    # The dataset whose limit binds: the common cause for every receiver it blocks.
+    limiting_dataset: str
+    available_bytes: Optional[int] = None
+    required_bytes: int = 0
+    opened_at: datetime
+    checked_at: datetime
+    next_check_at: datetime
+    failures: int = 0
