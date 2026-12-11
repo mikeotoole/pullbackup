@@ -220,7 +220,7 @@ def test_vanished_only_keeps_the_exact_coverage_claim_and_nonregular_is_not_comp
 
 
 def test_enospc_wins_over_a_mixed_log_and_real_causes_are_retained(tmp_path):
-    body = VAN + WARN24 + ENOSPC + b"\n"
+    body = VAN + WARN24 + b"Connection reset by peer\n" + ENOSPC + b"\n"
     assert classify(tmp_path, "rsync", 24, body).cause == "enospc"
     assert classify(tmp_path, "rsync", 24, body).coverage.coverage == ""
 
