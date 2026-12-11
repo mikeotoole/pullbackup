@@ -78,7 +78,8 @@ class DatasetStat:
 class ProbeResult:
     stats: Mapping[str, DatasetStat]
     probed_at: datetime
-
+    # Chain names absent from the answer WITHOUT proof that they do not exist yet.
+    unproven: frozenset = frozenset()
 
 class ProbeError(Exception):
     def __init__(self, reason: str):
@@ -144,6 +145,8 @@ def evaluate(dataset: str, result: Optional[ProbeResult], now: datetime) -> Verd
     age = due.aware(now) - due.aware(result.probed_at)
     if age > timedelta(seconds=max(1, int(settings.capacity_probe_max_age_seconds))) or age < -FUTURE_SKEW:
         return blocked(PROBE_STALE)
+    if result.unproven & set(chain_for(dataset)):
+        return blocked(PROBE_MISSING)
     present = [name for name in chain_for(dataset) if name in result.stats]
     if not present:
         return blocked(PROBE_MISSING)
@@ -173,11 +176,11 @@ async def zfs_probe(chain: tuple, timeout: float) -> ProbeResult:
         "zfs", "list", "-Hp", "-o",
         "name,available,used,referenced,quota,refquota,reservation,refreservation",
         *chain,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except BaseException:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -199,7 +202,23 @@ async def zfs_probe(chain: tuple, timeout: float) -> ProbeResult:
             raise ProbeError(PROBE_UNKNOWN) from None
     if not stats:
         raise ProbeError(PROBE_UNAVAILABLE if proc.returncode else PROBE_MISSING)
-    return ProbeResult(stats, due._now())
+    missing = [name for name in chain if name not in stats]
+    if not missing:
+        if proc.returncode:  # every name listed yet zfs reports an error: unreadable
+            raise ProbeError(PROBE_UNAVAILABLE)
+        return ProbeResult(stats, due._now())
+    # A missing name is a not-yet-created receive target only when the missing
+    # names are the TAIL of the chain and zfs said "does not exist" for each.
+    tail = tuple(chain[len(chain) - len(missing):])
+    gone = {
+        line.split("'")[1]
+        for line in err.decode(errors="replace").splitlines()
+        if line.startswith("cannot open '") and line.endswith(": dataset does not exist")
+        and line.count("'") == 2
+    }
+    contiguous = tuple(missing) == tail
+    unproven = frozenset(name for name in missing if not (contiguous and proc.returncode and name in gone))
+    return ProbeResult(stats, due._now(), unproven)
 
 
 # Tests replace this name; production uses the read-only probe above.

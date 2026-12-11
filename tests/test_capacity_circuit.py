@@ -588,9 +588,11 @@ async def test_the_real_probe_is_one_read_only_list_and_parses_unset_and_missing
     log = _fake_zfs(tmp_path, monkeypatch, (
         "printf 'cache\\t900\\t100\\t50\\t-\\t0\\t0\\t0\\n'\n"
         f"printf '{ROOT}\\t800\\t10\\t10\\t1000\\tnone\\t-\\t0\\n'\n"
+        f"echo \"cannot open '{ROOT}/new': dataset does not exist\" >&2\n"
         "exit 1\n"  # the not-yet-created target makes zfs exit 1 after listing the rest
     ))
     result = await capacity.zfs_probe(capacity.chain_for(f"{ROOT}/new"), 5)
+    assert not result.unproven
     assert set(result.stats) == {"cache", ROOT}
     assert result.stats[ROOT] == S(800, 10, 10, 1000, None, None, 0)
     assert result.stats["cache"].quota is None and result.probed_at == clock.now
@@ -598,6 +600,55 @@ async def test_the_real_probe_is_one_read_only_list_and_parses_unset_and_missing
     assert argv[0] == "list" and not set(argv) & {
         "destroy", "set", "create", "receive", "send", "rollback", "snapshot", "clone", "promote",
     }
+
+
+def test_a_chain_name_with_unproven_absence_blocks_the_receiver(clock, zfs):
+    stats = {"cache": S(10 * TB), f"{ROOT}/a": S(10 * TB)}  # ROOT is a gap, not proven absent
+    result = capacity.ProbeResult(stats, clock.now, unproven=frozenset({ROOT}))
+    v = capacity.evaluate(f"{ROOT}/a", result, clock.now)
+    assert v.ok is False and v.reason == capacity.PROBE_MISSING
+
+
+_ROWS = (
+    "printf 'cache\\t900\\t100\\t50\\t-\\t0\\t0\\t0\\n'\n"
+    f"printf '{ROOT}\\t800\\t10\\t10\\t-\\t-\\t0\\t0\\n'\n"
+)
+_ROW_A = f"printf '{ROOT}/a\\t800\\t10\\t10\\t-\\t-\\t0\\t0\\n'\n"
+_GONE = lambda n: f"echo \"cannot open '{n}': dataset does not exist\" >&2\n"  # noqa: E731
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case, body, admitted",
+    [
+        # (a) a zfs error that is not 'does not exist' drops the receiver: fail closed
+        ("io error drops target", "printf 'cache\\t900\\t1\\t1\\t-\\t-\\t0\\t0\\n'\n"
+         f"echo \"cannot open '{ROOT}/a': I/O error\" >&2\nexit 1\n", False),
+        ("no stderr at all", "printf 'cache\\t900\\t1\\t1\\t-\\t-\\t0\\t0\\n'\nexit 1\n", False),
+        # (b) a gap: ancestor ROOT missing while the target is present
+        ("gap in chain", "printf 'cache\\t900\\t1\\t1\\t-\\t-\\t0\\t0\\n'\n" + _ROW_A + _GONE(ROOT) + "exit 1\n", False),
+        # missing ancestor AND target, only the target proven
+        ("only one of two missing proven", "printf 'cache\\t900\\t1\\t1\\t-\\t-\\t0\\t0\\n'\n"
+         + _GONE(f"{ROOT}/a") + "exit 1\n", False),
+        # nonzero exit although every name listed
+        ("nonzero with full chain", _ROWS + _ROW_A + "exit 1\n", False),
+        # (c) a real first receive: contiguous missing tail, each proven
+        ("first receive", _ROWS + _GONE(f"{ROOT}/a") + "exit 1\n", True),
+        ("two missing proven", "printf 'cache\\t900\\t1\\t1\\t-\\t-\\t0\\t0\\n'\n"
+         + _GONE(ROOT) + _GONE(f"{ROOT}/a") + "exit 1\n", True),
+        ("all present, clean exit", _ROWS + _ROW_A, True),
+    ],
+)
+async def test_missing_chain_entries_are_admitted_only_with_proof_of_absence(
+    case, body, admitted, tmp_path, monkeypatch, clock
+):
+    _fake_zfs(tmp_path, monkeypatch, body)
+    monkeypatch.setattr(capacity.settings, "capacity_min_free_bytes", 1)  # fake rows are tiny
+    monkeypatch.setattr(capacity, "probe_datasets", capacity.zfs_probe)
+    v = await capacity._probe(f"{ROOT}/a", clock.now)
+    assert v.ok is admitted, case
+    if not admitted:
+        assert v.reason in (capacity.PROBE_MISSING, capacity.PROBE_UNAVAILABLE), case
 
 
 @pytest.mark.asyncio
