@@ -772,6 +772,7 @@ async def _execute_run(run_id: int) -> int:
         proc: Optional[asyncio.subprocess.Process] = None
         cancellation: Optional[asyncio.CancelledError] = None
         timed_out_after: Optional[int] = None
+        capture_failed = False
         try:
             # The destination descriptor is opened here and stays open across
             # `create_subprocess_exec`, because rsync dereferences /proc/self/fd/N
@@ -803,6 +804,7 @@ async def _execute_run(run_id: int) -> int:
                         # `_await_bounded` has reaped the group on timeout and
                         # cancellation, so the pipes reach EOF; settle is bounded.
                         await capture.settle()
+                        capture_failed = capture.write_error is not None
         except RunTimeout:
             # The bound that did not exist during the 2026-09 incident. The
             # subprocess group has already been terminated by `_await_bounded`,
@@ -865,7 +867,14 @@ async def _execute_run(run_id: int) -> int:
             run.files_transferred = files
             run.state = RunState.success if exit_code == 0 else RunState.failed
             if exit_code == 0 and cancellation is None and timed_out_after is None:
-                zero = run_diagnostics.classify(task.task_type, 0, log_path)
+                if capture_failed:
+                    # The raw log is truncated, so neither "no skipped entries"
+                    # nor anything else can be proven: never success.
+                    zero = run_diagnostics.unverifiable(
+                        task.task_type, 0, "the run log could not be fully written"
+                    )
+                else:
+                    zero = run_diagnostics.classify(task.task_type, 0, log_path)
                 if zero.cause:
                     # Exit 0 but entries were skipped: visibly incomplete, never
                     # a success, so last_success/freshness is not renewed.

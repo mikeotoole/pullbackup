@@ -114,10 +114,20 @@ _NONREGULAR = re.compile(rb"skipping non-regular file", _I)
 
 
 def _skipped_nonregular(path: Path) -> bool:
-    try:
-        return "incomplete" in _scan_only(path, _NONREGULAR)
-    except OSError:
-        return False
+    """True when the log shows a skipped nonregular entry; raises OSError when
+    the log cannot be read, so the caller fails closed instead of certifying."""
+    return "incomplete" in _scan_only(path, _NONREGULAR)
+
+
+def unverifiable(tool: str, exit_code: Optional[int], why: str) -> Diagnostic:
+    """Exit 0 whose completeness cannot be proven: a cause, never a success."""
+    tool = tool or "unknown"
+    return Diagnostic(
+        tool=tool,
+        cause="unknown",
+        message=f"{tool} exited {exit_code}: {why}; completeness cannot be proven",
+        exit_code=exit_code,
+    )
 
 
 def _scan_only(path: Path, pat: re.Pattern) -> set[str]:
@@ -139,7 +149,11 @@ def classify(task_type: str, exit_code: Optional[int], log_path: Path) -> Diagno
     if exit_code == 0:
         # rsync logs a skipped symlink/device at info level and still exits 0.
         # That is not a complete backup: report it as incomplete.
-        if tool == "rsync" and _skipped_nonregular(Path(log_path)):
+        try:
+            skipped = tool == "rsync" and _skipped_nonregular(Path(log_path))
+        except OSError:
+            return unverifiable(tool, exit_code, "the run log could not be read")
+        if skipped:
             return Diagnostic(
                 tool=tool,
                 cause="incomplete",

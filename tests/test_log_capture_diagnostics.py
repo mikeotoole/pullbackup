@@ -388,3 +388,76 @@ async def test_exit_zero_clean_rsync_with_progress_and_stats_still_succeeds(
     assert run.state == RunState.success and run.diagnostic == ""
     with Session(sqlite_engine) as s:
         assert due.last_success_at(s, task) is not None
+
+
+# ---- capture/log failures fail closed --------------------------------------
+
+
+class _FullSink:
+    """A log sink that is full: every write after the header raises ENOSPC."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def write(self, data):
+        import errno
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def flush(self):
+        pass
+
+
+@pytest.fixture
+def full_log_sink(monkeypatch):
+    original = lc.LogCapture.__init__
+
+    def init(self, sink):
+        original(self, _FullSink(sink))
+
+    monkeypatch.setattr(lc.LogCapture, "__init__", init)
+
+
+CAPTURE_ROWS = [
+    pytest.param("rsync", {"err": b'skipping non-regular file "dev/x"\n'}, id="rsync-skip-stderr"),
+    pytest.param("rsync", {"out": b"Number of files: 3\nTotal file size: 10 bytes\n"}, id="rsync-clean"),
+    pytest.param("syncoid", {"out": b"INFO: Sending incremental\n"}, id="syncoid-clean"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_type,streams", CAPTURE_ROWS)
+async def test_exit_zero_with_failed_log_capture_is_never_success(
+    sqlite_engine, tmp_path, clock, scripted, full_log_sink, task_type, streams
+):
+    import json
+    src = make_source(sqlite_engine)
+    task = make_task(sqlite_engine, tmp_path, src, 0, clock.now, task_type=task_type)
+    if task_type == "syncoid":
+        with Session(sqlite_engine) as s:
+            row = s.get(Task, task)
+            row.remote_path, row.local_path = "tank/src", "cache/docker_remote/dst"
+            s.add(row)
+            s.commit()
+    scripted(code=0, **streams)
+    await scheduler._execute(task)
+    await drain()
+    run = last_run(sqlite_engine, task)
+    assert run.state == RunState.failed
+    assert run.exit_code == 0  # the real exit code is preserved, not faked nonzero
+    d = json.loads(run.diagnostic)
+    assert d == {"tool": task_type, "cause": "unknown", "exit_code": 0}
+    assert run.error_message and "dev/x" not in run.error_message
+    with Session(sqlite_engine) as s:
+        assert due.last_success_at(s, task) is None
+
+
+def test_exit_zero_with_unreadable_log_is_not_certified_complete(tmp_path):
+    d = diag.classify("rsync", 0, tmp_path / "missing.log")
+    assert d.cause == "unknown" and d.tool == "rsync" and d.message
+    assert d.as_json()
+
+
+def test_exit_zero_with_readable_clean_log_still_has_no_cause(tmp_path):
+    p = tmp_path / "ok.log"
+    p.write_bytes(b"Number of files: 1\n")
+    assert diag.classify("rsync", 0, p).cause == ""
