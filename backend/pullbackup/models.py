@@ -116,6 +116,10 @@ class Run(SQLModel, table=True):
     coverage: str = ""
     omitted_count: Optional[int] = None
     prior_success_run_id: Optional[int] = None
+    # Additive structured failure cause (services/run_diagnostics.py): JSON
+    # {"tool","cause","exit_code"} for a nonzero exit, "" otherwise. Closed
+    # vocabulary; never log text, paths or secrets. Not read by freshness.
+    diagnostic: str = ""
 
     task: Optional[Task] = Relationship(back_populates="runs")
 

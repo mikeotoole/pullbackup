@@ -17,7 +17,7 @@ from sqlmodel import Session, select
 from ..config import settings
 from ..db import engine
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
-from . import due, fs, rsync_coverage
+from . import due, fs, log_capture, run_diagnostics
 
 # concurrency control
 _global_sem = asyncio.Semaphore(settings.max_concurrent_runs)
@@ -781,14 +781,28 @@ async def _execute_run(run_id: int) -> int:
                 with open(log_path, "wb") as logf:
                     logf.write(f"# pullbackup run {run_id} ({task.task_type})\n# args: {' '.join(args)}\n\n".encode())
                     logf.flush()
-                    proc = await asyncio.create_subprocess_exec(
-                        *args,
-                        stdout=logf,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
-                        pass_fds=pass_fds,
-                    )
-                    exit_code = await _await_bounded(proc, deadline, timeout)
+                    # Separate pipes, framed into the log (log_capture): one
+                    # merged fd let unterminated progress glue onto diagnostics.
+                    capture = log_capture.LogCapture(logf)
+                    out_fd, err_fd = await capture.open()
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            *args,
+                            stdout=out_fd,
+                            stderr=err_fd,
+                            start_new_session=True,
+                            pass_fds=pass_fds,
+                        )
+                    except BaseException:
+                        await capture.settle()
+                        raise
+                    capture.release_child_ends()
+                    try:
+                        exit_code = await _await_bounded(proc, deadline, timeout)
+                    finally:
+                        # `_await_bounded` has reaped the group on timeout and
+                        # cancellation, so the pipes reach EOF; settle is bounded.
+                        await capture.settle()
         except RunTimeout:
             # The bound that did not exist during the 2026-09 incident. The
             # subprocess group has already been terminated by `_await_bounded`,
@@ -873,21 +887,21 @@ async def _execute_run(run_id: int) -> int:
                     f"and its process group was terminated"
                 )
             elif exit_code != 0:
-                run.error_message = f"rsync exited {exit_code}"
-                if task.task_type == "rsync":
-                    claim = rsync_coverage.classify_rsync(exit_code, log_path)
-                    if claim.coverage:
-                        # Still `failed`: 24 is never success. The claim only
-                        # records WHY and how much, and lets due.py hold the
-                        # debt instead of rescanning the whole tree.
-                        run.coverage = claim.coverage
-                        run.omitted_count = claim.omitted
-                        run.error_message = claim.message
-                        run.prior_success_run_id = session.exec(
-                            select(Run.id)
-                            .where(Run.task_id == run.task_id, Run.state == RunState.success)
-                            .order_by(Run.finished_at.desc())
-                        ).first()
+                diagnosis = run_diagnostics.classify(task.task_type, exit_code, log_path)
+                run.error_message = diagnosis.message
+                run.diagnostic = diagnosis.as_json()
+                claim = diagnosis.coverage
+                if claim.coverage:
+                    # Still `failed`: 24 is never success. The claim only
+                    # records WHY and how much, and lets due.py hold the
+                    # debt instead of rescanning the whole tree.
+                    run.coverage = claim.coverage
+                    run.omitted_count = claim.omitted
+                    run.prior_success_run_id = session.exec(
+                        select(Run.id)
+                        .where(Run.task_id == run.task_id, Run.state == RunState.success)
+                        .order_by(Run.finished_at.desc())
+                    ).first()
             session.add(run)
             # Settle the due obligation in the SAME transaction that makes the
             # run terminal, so a success clears the debt it satisfied

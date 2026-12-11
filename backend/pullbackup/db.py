@@ -49,6 +49,7 @@ def _ensure_columns() -> None:
             ("coverage", "VARCHAR NOT NULL DEFAULT ''"),
             ("omitted_count", "INTEGER"),
             ("prior_success_run_id", "INTEGER"),
+            ("diagnostic", "VARCHAR NOT NULL DEFAULT ''"),
         ],
     }
     with engine.connect() as conn:
