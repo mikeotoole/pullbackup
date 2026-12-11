@@ -864,6 +864,14 @@ async def _execute_run(run_id: int) -> int:
             run.bytes_transferred = bytes_
             run.files_transferred = files
             run.state = RunState.success if exit_code == 0 else RunState.failed
+            if exit_code == 0 and cancellation is None and timed_out_after is None:
+                zero = run_diagnostics.classify(task.task_type, 0, log_path)
+                if zero.cause:
+                    # Exit 0 but entries were skipped: visibly incomplete, never
+                    # a success, so last_success/freshness is not renewed.
+                    run.state = RunState.failed
+                    run.error_message = zero.message
+                    run.diagnostic = zero.as_json()
             if cancellation is not None:
                 # An OPERATOR cancellation gets its own terminal state, because
                 # `failed` would misreport a deliberate stop as a broken

@@ -351,3 +351,40 @@ async def test_exit_zero_run_has_no_diagnostic(sqlite_engine, tmp_path, clock, s
     await drain()
     run = last_run(sqlite_engine, task)
     assert run.state == RunState.success and run.diagnostic == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["out", "err"])
+async def test_exit_zero_with_skipped_nonregular_is_incomplete_not_success(
+    sqlite_engine, tmp_path, clock, scripted, channel
+):
+    src = make_source(sqlite_engine)
+    task = make_task(sqlite_engine, tmp_path, src, 0, clock.now)
+    line = b"skipping non-regular file \"dev/x\"\n"
+    scripted(**{channel: b"Number of files: 2\n" + line if channel == "out" else line}, code=0)
+    await scheduler._execute(task)
+    await drain()
+    run = last_run(sqlite_engine, task)
+    assert run.state == RunState.failed and run.exit_code == 0
+    assert run.state != RunState.success
+    import json
+    assert json.loads(run.diagnostic) == {"tool": "rsync", "cause": "incomplete", "exit_code": 0}
+    assert "dev/x" not in run.error_message and "dev/x" not in run.diagnostic
+    assert run.error_message
+    with Session(sqlite_engine) as s:
+        assert due.last_success_at(s, task) is None  # never renews freshness
+
+
+@pytest.mark.asyncio
+async def test_exit_zero_clean_rsync_with_progress_and_stats_still_succeeds(
+    sqlite_engine, tmp_path, clock, scripted
+):
+    src = make_source(sqlite_engine)
+    task = make_task(sqlite_engine, tmp_path, src, 0, clock.now)
+    scripted(out=PROGRESS + b"\nNumber of files: 3\nTotal file size: 10 bytes\n", code=0)
+    await scheduler._execute(task)
+    await drain()
+    run = last_run(sqlite_engine, task)
+    assert run.state == RunState.success and run.diagnostic == ""
+    with Session(sqlite_engine) as s:
+        assert due.last_success_at(s, task) is not None

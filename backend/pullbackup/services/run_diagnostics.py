@@ -110,9 +110,42 @@ def _scan(tool: str, path: Path) -> set[str]:
     return found
 
 
+_NONREGULAR = re.compile(rb"skipping non-regular file", _I)
+
+
+def _skipped_nonregular(path: Path) -> bool:
+    try:
+        return "incomplete" in _scan_only(path, _NONREGULAR)
+    except OSError:
+        return False
+
+
+def _scan_only(path: Path, pat: re.Pattern) -> set[str]:
+    carry = b""
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK)
+            if not chunk:
+                return set()
+            parts = _SPLIT.split(carry + chunk)
+            carry = parts.pop()
+            if any(pat.search(line) for line in parts) or pat.search(carry):
+                return {"incomplete"}
+            carry = carry[-OVERLAP:]
+
+
 def classify(task_type: str, exit_code: Optional[int], log_path: Path) -> Diagnostic:
     tool = task_type or "unknown"
     if exit_code == 0:
+        # rsync logs a skipped symlink/device at info level and still exits 0.
+        # That is not a complete backup: report it as incomplete.
+        if tool == "rsync" and _skipped_nonregular(Path(log_path)):
+            return Diagnostic(
+                tool=tool,
+                cause="incomplete",
+                message=f"{tool} exited 0: {_PHRASE['incomplete']}",
+                exit_code=exit_code,
+            )
         return Diagnostic(tool=tool, exit_code=exit_code)
     try:
         found = _scan(tool, Path(log_path))
