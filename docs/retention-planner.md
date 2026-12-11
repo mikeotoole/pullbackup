@@ -43,7 +43,15 @@ it. Protections (default-deny): `unknown_family`, `held`, `holds_unknown`,
 `receive_state_unknown`, `lineage_unknown` (no source counterpart),
 `no_common_base` and `common_base`: **every** snapshot whose GUID is present on
 both sides, in every dataset and family, whatever its age or window. Only
-destination-only snapshots can be candidates. `recent_restorable` also applies.
+destination-only snapshots can be candidates. `shared_guid`: a destination
+snapshot whose GUID appears **anywhere** in the source inventory (any dataset,
+e.g. after a source rename/move) is protected even when its counterpart path
+does not hold that GUID. This global protection only adds safety: it never
+counts as a counterpart base (`no_common_base` still depends on the counterpart
+dataset alone) and never makes a dataset without a counterpart disposable.
+A source snapshot GUID that is not a non-empty string, or a destination GUID
+that is neither a string nor absent, blocks the plan
+(`source_guid_invalid`/`destination_guid_invalid`). `recent_restorable` also applies.
 
 The whole plan is **blocked** (zero candidates) on: a missing, stale,
 future-stamped or incomplete inventory, a missing, malformed or mismatched
