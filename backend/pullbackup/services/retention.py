@@ -326,7 +326,9 @@ def _check_inventory(inv, label, now, policy, blockers):
 
 def _inventory_digest(enum, inv) -> dict:
     rows = sorted(
-        ((dsname, s.name, s.guid, s.creation, s.holds,
+        ((dsname, s.name,
+          s.guid if s.guid is None or isinstance(s.guid, str) else f"<invalid-guid:{type(s.guid).__name__}>",
+          s.creation, s.holds,
           None if s.clones is None else sorted(s.clones), s.used)
          for dsname, v in enum.items() if v for s in v[0]),
         key=repr,

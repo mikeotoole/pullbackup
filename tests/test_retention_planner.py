@@ -917,21 +917,28 @@ def test_crosspath_plan_is_order_independent_and_digest_stable():
                        src.captured_at, src.complete, src.expected_datasets)
         p2 = plan_of(d2, s2)
         assert p2.candidates == base.candidates and p2.protected == base.protected
+        assert p2.digest == base.digest and p2.inventories == base.inventories
 
 
-@pytest.mark.parametrize("bad", [None, "", 7, ["G"], ("G",), {"G"}, b"G"])
+_MIXED = {1: "a", "b": "c"}
+_BAD_EXTRA = [_MIXED, {"nested": {1: "a", "b": "c"}}, {(1, 2): "a"}]
+
+
+@pytest.mark.parametrize("bad", [None, "", 7, ["G"], ("G",), {"G"}, b"G"] + _BAD_EXTRA)
 def test_malformed_source_guid_blocks_structured(bad):
     dest, src, _ = _crosspath_pair()
     sd = list(src.datasets)
     sd[2] = DI(sd[2].name, sd[2].snapshots + (S(sd[2].name, "bad", bad, NOW, 0, (), 0),), sd[2].resumable)
     plan = plan_of(dest, Inventory(src.root, tuple(sd), src.captured_at, src.complete, frozenset(d.name for d in sd)))
     _blocked(plan, "source_guid_invalid")
+    assert plan.verify()
 
 
-@pytest.mark.parametrize("bad", ["", 7, ["G"], {"G"}, b"G"])
+@pytest.mark.parametrize("bad", ["", 7, ["G"], {"G"}, b"G"] + _BAD_EXTRA)
 def test_malformed_destination_guid_blocks_structured(bad):
     dest, src, child = _crosspath_pair()
     dd = list(dest.datasets)
     dd[1] = DI(dd[1].name, dd[1].snapshots + (S(child, H + "bad", bad, NOW - 40 * HOUR, 0, (), 0),), dd[1].resumable)
-    _blocked(plan_of(Inventory(dest.root, tuple(dd), dest.captured_at, dest.complete, dest.expected_datasets), src),
-             "destination_guid_invalid")
+    plan = plan_of(Inventory(dest.root, tuple(dd), dest.captured_at, dest.complete, dest.expected_datasets), src)
+    _blocked(plan, "destination_guid_invalid")
+    assert plan.verify()

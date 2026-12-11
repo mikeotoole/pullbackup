@@ -49,8 +49,9 @@ e.g. after a source rename/move) is protected even when its counterpart path
 does not hold that GUID. This global protection only adds safety: it never
 counts as a counterpart base (`no_common_base` still depends on the counterpart
 dataset alone) and never makes a dataset without a counterpart disposable.
-A source snapshot GUID that is not a non-empty string, or a destination GUID
-that is neither a string nor absent, blocks the plan
+A source or destination snapshot GUID that is not a non-empty string (a
+destination GUID may also be absent/`None`, which is protected per snapshot)
+blocks the plan
 (`source_guid_invalid`/`destination_guid_invalid`). `recent_restorable` also applies.
 
 The whole plan is **blocked** (zero candidates) on: a missing, stale,
