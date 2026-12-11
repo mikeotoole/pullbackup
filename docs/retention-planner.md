@@ -28,8 +28,11 @@ There is no enable flag: every plan states `execution_enabled: false`.
 Callers supply a destination `Inventory` and a source `Inventory` (the lineage),
 each a bounded, read-once snapshot of datasets, snapshots (GUID, creation,
 holds, clones, advisory `used`) and per-dataset receive state, stamped with a
-capture time, a completeness flag and the set of datasets expected beneath the
-root. Nothing here reads storage; the planner takes an injected `now`.
+capture time, a completeness flag and the **explicit set of datasets expected
+beneath the root**. That manifest is mandatory on BOTH sides and must equal the
+enumerated datasets exactly. A dataset's receive state defaults to unknown
+(`None`), which keeps every snapshot in it; only an explicit `False` lets
+disposal proceed. Nothing here reads storage; the planner takes an injected `now`.
 
 ## Verdicts
 
@@ -38,14 +41,18 @@ it. Protections (default-deny): `unknown_family`, `held`, `holds_unknown`,
 `clone_origin`, `clones_unknown`, `guid_unknown`, `guid_duplicate`,
 `creation_unknown`, `future_dated`, `receive_resumable`,
 `receive_state_unknown`, `lineage_unknown` (no source counterpart),
-`no_common_base`, `common_base` (newest GUID present on both sides) and
-`recent_restorable`.
+`no_common_base` and `common_base`: **every** snapshot whose GUID is present on
+both sides, in every dataset and family, whatever its age or window. Only
+destination-only snapshots can be candidates. `recent_restorable` also applies.
 
 The whole plan is **blocked** (zero candidates) on: a missing, stale,
-future-stamped or incomplete inventory, a missing descendant expectation, an
-unenumerated descendant, a dataset outside the root, a snapshot listed under
-the wrong dataset, or an enumeration over `max_datasets`/`max_snapshots`.
-Enumeration reads at most the bound plus one item.
+future-stamped or incomplete inventory, a missing, malformed or mismatched
+descendant manifest on either side (`descendant_expectation_missing`/`_invalid`,
+`descendant_not_enumerated`, `dataset_not_expected`), a dataset outside the
+root, a snapshot listed under the wrong dataset, a snapshot name that is empty
+or contains `,` `@` `/` `%` or whitespace or a duplicate name in a dataset
+(`snapshot_name_invalid`/`_duplicate`), or an enumeration over
+`max_datasets`/`max_snapshots`. Enumeration reads at most the bound plus one item.
 
 ## Status and reclaim
 
