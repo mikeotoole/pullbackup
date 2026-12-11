@@ -821,3 +821,117 @@ def test_legacy_hourly_policy_models_exactly_the_old_family():
     assert [(f.prefix, f.hourly, f.daily, f.weekly) for f in pol.families] == [(H, 24, 0, 0)]
     with pytest.raises(ValueError):
         R.legacy_hourly_policy(0)
+
+
+# ---- global (cross-path) GUID protection ---------------------------------
+# D-crosspath: "every GUID present on both supplied inventories" is global, not per
+# relative path. A snapshot moved/renamed on the source keeps its GUID elsewhere.
+
+def _crosspath_pair(extra_dest=(), extra_src=None, old_age=40 * HOUR):
+    child = ROOT + "/child"
+    old = snap(child, H + "old", old_age, guid="GUID1")
+    new = snap(child, H + "new", 30 * HOUR, guid="GUID2")
+    dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5])),
+                      ds(child, hourly_set(child, [1, 2, 3, 4]) + [old, new] + list(extra_dest))])
+    base = lambda p: S(p, BASE, "BASEGUID-" + p[len(SROOT):], NOW - 60, 0, (), 0)
+    src_ds = [ds(SROOT, [base(SROOT)], base=False),
+              ds(SROOT + "/child", [base(SROOT + "/child"), S(SROOT + "/child", H + "new", "GUID2", new.creation, 0, (), 0)], base=False),
+              ds(SROOT + "/renamed", [S(SROOT + "/renamed", H + "old", "GUID1", old.creation, 0, (), 0)] + list(extra_src or ()), base=False)]
+    return dest, inv(SROOT, src_ds), child
+
+
+def test_crosspath_guid_after_source_rename_is_protected():
+    dest, src, child = _crosspath_pair()
+    plan = plan_of(dest, src)
+    assert plan.status == R.PLANNED
+    assert (child, H + "old") not in candidates(plan)
+    assert "shared_guid" in protections(plan, child, H + "old")
+    assert "common_base" in protections(plan, child, H + "new")
+
+
+def test_crosspath_protection_does_not_supply_a_counterpart_base():
+    child = ROOT + "/child"
+    dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5])),
+                      ds(child, hourly_set(child, [1, 2, 3, 4, 5]) + [snap(child, H + "old", 40 * HOUR, guid="GUID1")])])
+    base = S(SROOT, BASE, "BASEGUID-", NOW - 60, 0, (), 0)
+    # GUID1 exists only under an unrelated source path; the counterpart has no common GUID
+    src = inv(SROOT, [ds(SROOT, [base], base=False),
+                      ds(SROOT + "/child", [S(SROOT + "/child", "x", "OTHER", NOW, 0, (), 0)], base=False),
+                      ds(SROOT + "/elsewhere", [S(SROOT + "/elsewhere", "y", "GUID1", NOW, 0, (), 0)], base=False)])
+    plan = plan_of(dest, src)
+    assert plan.status == R.PLANNED
+    assert not any(d == child for d, _ in candidates(plan))
+    for p in plan.protected:
+        if p.dataset == child:
+            assert "no_common_base" in p.reasons
+
+
+def test_crosspath_does_not_make_a_missing_counterpart_disposable():
+    orphan = ROOT + "/orphan"
+    dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5])),
+                      ds(orphan, hourly_set(orphan, [1, 2, 3, 4, 5]) + [snap(orphan, H + "old", 40 * HOUR, guid="G9")])])
+    src = inv(SROOT, [ds(SROOT, [S(SROOT, BASE, "BASEGUID-", NOW - 60, 0, (), 0),
+                                 S(SROOT, "m", "G9", NOW, 0, (), 0)], base=False)])
+    plan = plan_of(dest, src)
+    assert not any(d == orphan for d, _ in candidates(plan))
+    assert all("lineage_unknown" in p.reasons for p in plan.protected if p.dataset == orphan)
+
+
+@pytest.mark.parametrize("src_path", ["", "/child/deep", "/sibling", "/sibling/cousin", "/a/b/c/d"])
+def test_crosspath_guid_at_any_source_path_protects_every_destination_family(src_path):
+    child = ROOT + "/child"
+    mine = hourly_set(child, range(1, 9)) + [snap(child, f"{D}{d}", d * DAY + 60) for d in range(1, 9)] \
+        + [snap(child, "manual-" + str(i), (50 + i) * HOUR) for i in range(3)]
+    dest = inv(ROOT, [ds(ROOT, hourly_set(ROOT, [1, 2, 3, 4, 5])), ds(child, mine)])
+    # the counterpart shares ONLY the base; every other child snapshot is shared at a different path
+    src_snaps = [S(SROOT + src_path, s.name, s.guid, s.creation, 0, (), 0) for s in mine]
+    paths = {SROOT: [S(SROOT, BASE, "BASEGUID-", NOW - 60, 0, (), 0)],
+             SROOT + "/child": [S(SROOT + "/child", BASE, "BASEGUID-/child", NOW - 60, 0, (), 0)]}
+    paths.setdefault(SROOT + src_path, [])
+    paths[SROOT + src_path] = paths[SROOT + src_path] + src_snaps
+    plan = plan_of(dest, inv(SROOT, [ds(p, v, base=False) for p, v in paths.items()]))
+    shared = {s.guid for s in mine}
+    assert all(c.guid not in shared for c in plan.candidates)
+    for s in mine:
+        assert (child, s.name) not in candidates(plan)
+
+
+def test_crosspath_and_samepath_common_both_protect_and_unmatched_stay_candidates():
+    extra = snap(ROOT + "/child", H + "unmatched", 45 * HOUR, guid="UNMATCHED")
+    dest, src, child = _crosspath_pair(extra_dest=[extra])
+    plan = plan_of(dest, src)
+    assert (child, H + "unmatched") in candidates(plan)  # destination-only positive control
+    assert (child, H + "old") not in candidates(plan) and (child, H + "new") not in candidates(plan)
+
+
+def test_crosspath_plan_is_order_independent_and_digest_stable():
+    dest, src, _ = _crosspath_pair()
+    base = plan_of(dest, src)
+    rng = random.Random(7)
+    for _ in range(5):
+        d2 = Inventory(dest.root, tuple(DI(d.name, tuple(rng.sample(d.snapshots, len(d.snapshots))), d.resumable)
+                                        for d in rng.sample(dest.datasets, len(dest.datasets))),
+                       dest.captured_at, dest.complete, dest.expected_datasets)
+        s2 = Inventory(src.root, tuple(DI(d.name, tuple(rng.sample(d.snapshots, len(d.snapshots))), d.resumable)
+                                       for d in rng.sample(src.datasets, len(src.datasets))),
+                       src.captured_at, src.complete, src.expected_datasets)
+        p2 = plan_of(d2, s2)
+        assert p2.candidates == base.candidates and p2.protected == base.protected
+
+
+@pytest.mark.parametrize("bad", [None, "", 7, ["G"], ("G",), {"G"}, b"G"])
+def test_malformed_source_guid_blocks_structured(bad):
+    dest, src, _ = _crosspath_pair()
+    sd = list(src.datasets)
+    sd[2] = DI(sd[2].name, sd[2].snapshots + (S(sd[2].name, "bad", bad, NOW, 0, (), 0),), sd[2].resumable)
+    plan = plan_of(dest, Inventory(src.root, tuple(sd), src.captured_at, src.complete, frozenset(d.name for d in sd)))
+    _blocked(plan, "source_guid_invalid")
+
+
+@pytest.mark.parametrize("bad", ["", 7, ["G"], {"G"}, b"G"])
+def test_malformed_destination_guid_blocks_structured(bad):
+    dest, src, child = _crosspath_pair()
+    dd = list(dest.datasets)
+    dd[1] = DI(dd[1].name, dd[1].snapshots + (S(child, H + "bad", bad, NOW - 40 * HOUR, 0, (), 0),), dd[1].resumable)
+    _blocked(plan_of(Inventory(dest.root, tuple(dd), dest.captured_at, dest.complete, dest.expected_datasets), src),
+             "destination_guid_invalid")

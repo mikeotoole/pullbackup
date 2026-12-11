@@ -232,7 +232,8 @@ class RetentionPlan:
 
 
 def _canon(body: dict) -> bytes:
-    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(body, sort_keys=True, separators=(",", ":"),
+                      default=lambda o: f"<unserializable:{type(o).__name__}>").encode()
 
 
 def _digest(body: dict) -> str:
@@ -382,7 +383,29 @@ def _week_keep(snaps, now, window, reasons_by_id):
         reasons_by_id[s.name].add("window_weekly")
 
 
-def _classify_dataset(dsname, snaps, resumable, src_snaps, policy, now):
+def _global_source_guids(src, dest, blockers):
+    """The validated GUID set of the WHOLE source inventory (every dataset, any path).
+
+    A source snapshot GUID must be a non-empty str; a destination GUID must be
+    None (unknown, protected per snapshot) or a str. Anything else cannot certify
+    a candidate list, so it blocks the plan (structured, fail closed)."""
+    guids = set()
+    for label, enum, strict in (("source", src, True), ("destination", dest, False)):
+        for dsname, entry in enum.items():
+            if not entry:
+                continue
+            snaps = entry[0]
+            for s in snaps:
+                g = s.guid
+                if isinstance(g, str) and g:
+                    if strict:
+                        guids.add(g)
+                elif strict or g is not None:
+                    blockers.append(Blocker(f"{label}_guid_invalid", f"{dsname}@{s.name}"))
+    return guids
+
+
+def _classify_dataset(dsname, snaps, resumable, src_snaps, policy, now, global_guids=frozenset()):
     """-> (candidates, protected, kept) for one destination dataset."""
     safety = {s.name: set() for s in snaps}
     window = {s.name: set() for s in snaps}
@@ -412,6 +435,13 @@ def _classify_dataset(dsname, snaps, resumable, src_snaps, policy, now):
         else:
             for s in common:
                 safety[s.name].add("common_base")
+
+    # Global invariant: a GUID present ANYWHERE in the source inventory (e.g. after a
+    # rename/move) is protected here too. This only ADDS protection: it never
+    # supplies a counterpart base nor clears no_common_base/lineage_unknown.
+    for s in snaps:
+        if s.guid and s.guid in global_guids:
+            safety[s.name].add("shared_guid")
 
     fam = {}
     for s in snaps:
@@ -475,12 +505,16 @@ def plan_retention(destination, source, policy: RetentionPolicy, now: int) -> Re
         inventories[label] = None if enum is None else _inventory_digest(enum, inv)
 
     candidates, protected, kept = [], [], []
+    global_guids = frozenset()
+    if dest is not None and src is not None:
+        global_guids = frozenset(_global_source_guids(src, dest, blockers))
     if not blockers:
         src_by_rel = {k[len(source.root):]: v[0] for k, v in src.items()}
         for dsname in sorted(dest):
             snaps, resumable = dest[dsname]
             rel = dsname[len(destination.root):]
-            c, p, k = _classify_dataset(dsname, snaps, resumable, src_by_rel.get(rel), policy, now)
+            c, p, k = _classify_dataset(dsname, snaps, resumable, src_by_rel.get(rel), policy, now,
+                                      global_guids)
             candidates += c
             protected += p
             kept += k
