@@ -30,6 +30,14 @@ class Framer:
         self._emit = emit
         self._max = max_frame
         self._pending = b""
+        # True while the frame being emitted does NOT begin a physical line: it
+        # is the tail of a line longer than max_frame that was split.
+        self._cont = False
+
+    @property
+    def continuation(self) -> bool:
+        """Readable from inside `emit`: this frame continues a split line."""
+        return self._cont
 
     @property
     def pending_size(self) -> int:
@@ -46,19 +54,23 @@ class Framer:
             buf = buf[start:]
         while len(buf) > self._max:
             self._emit(buf[: self._max] + b"\n")
+            self._cont = True
             buf = buf[self._max :]
         self._pending = buf
 
     def _emit_bounded(self, frame: bytes) -> None:
         while len(frame) > self._max + 1:
             self._emit(frame[: self._max] + b"\n")
+            self._cont = True
             frame = frame[self._max :]
         self._emit(frame)
+        self._cont = False
 
     def finish(self) -> None:
         if self._pending:
             self._emit(self._pending + b"\n")
             self._pending = b""
+            self._cont = False
 
 
 async def _pump(reader: asyncio.StreamReader, framer: Framer) -> None:
@@ -99,14 +111,19 @@ class LogCapture:
         except OSError as error:
             self.write_error = error
 
-    def _write_stderr(self, frame: bytes) -> None:
-        if self._fatal is not None and self._fatal.search(frame):
+    def _write_stderr(self, frame: bytes, continuation: bool = False) -> None:
+        # Only a frame that BEGINS a physical line can be a tool's fatal line:
+        # the tail of an oversized line is arbitrary bytes, not a message.
+        if self._fatal is not None and not continuation and self._fatal.search(frame):
             self.fatal_event.set()
         self._write(frame)
 
     def make_framers(self) -> tuple[Framer, Framer]:
         """(stdout, stderr) framers; only the stderr one can signal fatal."""
-        return Framer(self._write), Framer(self._write_stderr)
+        stderr: list[Framer] = []
+        framer = Framer(lambda frame: self._write_stderr(frame, stderr[0].continuation))
+        stderr.append(framer)
+        return Framer(self._write), framer
 
     async def open(self) -> tuple[int, int]:
         """Create the two pipes; return the child's (stdout, stderr) write fds.

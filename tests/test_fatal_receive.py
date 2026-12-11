@@ -155,6 +155,137 @@ async def test_proven_enospc_ends_run_reaps_tree_and_releases_once_after_proof(
 
 
 @pytest.mark.asyncio
+async def test_unproven_reap_keeps_every_owner_held_until_the_group_is_gone(
+    sqlite_engine, tmp_path, monkeypatch, stub
+):
+    """A group still signalable at the bound (a D-state zfs receive) is NOT
+    proof: the run is failed 'NOT proven' but source, destination and the
+    global slot stay held, then are released exactly once after proof."""
+    use_timeout(monkeypatch, 600)
+    monkeypatch.setattr(runner, "FATAL_REAP_SECONDS", 0.5)
+    monkeypatch.setattr(runner, "FATAL_HOLD_POLL_SECONDS", 0.1)
+    (task,) = create_source_tasks(sqlite_engine, count=1)
+    release_file, child_pid_file = stub("rsync", "unproven", stderr=RSYNC_FATAL)
+    stuck = {"on": True}
+    real_killpg = runner.os.killpg
+
+    def sticky_killpg(pgid, sig):
+        # Really kills, but while `stuck` the group never reports gone.
+        try:
+            real_killpg(pgid, sig)
+        except ProcessLookupError:
+            if not stuck["on"]:
+                raise
+
+    monkeypatch.setattr(runner.os, "killpg", sticky_killpg)
+    sem_before = runner._global_sem._value
+    run_id, execution, captured = await start_blocking_run(
+        sqlite_engine, task.id, monkeypatch
+    )
+    await wait_for_child_pid(child_pid_file)
+    try:
+        run = await wait_for_state(sqlite_engine, run_id, (RunState.failed,), timeout=15)
+        assert "NOT proven" in run.error_message
+        await asyncio.sleep(0.5)  # well past the reap bound
+        assert not execution.done(), "owners were released without cleanup proof"
+        assert any(l.locked() for l in runner._source_locks.values())
+        assert runner._global_sem._value == sem_before - 1
+        assert len(runner._active_destinations) == 1
+        stuck["on"] = False  # now the group can be proven empty
+        await asyncio.wait_for(execution, 15)
+    finally:
+        stuck["on"] = False
+        await drain(execution, release_file, captured.get("process"))
+    assert runner._global_sem._value == sem_before
+    assert not any(l.locked() for l in runner._source_locks.values())
+    assert runner._active_destinations == {}
+
+
+@pytest.mark.asyncio
+async def test_operator_cancel_during_the_fatal_reap_ends_cancelled_after_the_reap(
+    sqlite_engine, tmp_path, monkeypatch, stub
+):
+    use_timeout(monkeypatch, 600)
+    (task,) = create_source_tasks(sqlite_engine, count=1)
+    release_file, child_pid_file = stub("rsync", "cancelreap", stderr=RSYNC_FATAL)
+    entered = asyncio.Event()
+    finished = []
+    real_reap = runner._reap_fatal_group
+
+    async def slow_reap(proc):
+        entered.set()
+        await asyncio.sleep(0.5)  # the cancel lands while this runs
+        result = await real_reap(proc)
+        finished.append(process_state(int(child_pid_file.read_text())))
+        return result
+
+    monkeypatch.setattr(runner, "_reap_fatal_group", slow_reap)
+    sem_before = runner._global_sem._value
+    run_id, execution, captured = await start_blocking_run(
+        sqlite_engine, task.id, monkeypatch
+    )
+    await wait_for_child_pid(child_pid_file)
+    try:
+        await asyncio.wait_for(entered.wait(), 15)
+        await runner.cancel_run(run_id)
+        run = await wait_for_state(
+            sqlite_engine, run_id, (RunState.cancelled, RunState.failed), timeout=15
+        )
+        await asyncio.gather(execution, return_exceptions=True)
+    finally:
+        await drain(execution, release_file, captured.get("process"))
+    assert run.state == RunState.cancelled
+    assert finished and finished[0] in (None, "Z"), "reap did not finish before the end"
+    assert runner._global_sem._value == sem_before
+    assert not any(l.locked() for l in runner._source_locks.values())
+    assert runner._active_destinations == {}
+
+
+def _collect_frames(feeds):
+    frames = []
+    framer = lc.Framer(lambda f: frames.append((f, framer.continuation)), max_frame=100)
+    for data in feeds:
+        framer.feed(data)
+    framer.finish()
+    return frames
+
+
+OVERSIZED_FATAL_FEEDS = [
+    [b"x" * 100 + RSYNC_FATAL.encode() + b"\n"],  # one feed, exact max prefix
+    [b"x" * 100, RSYNC_FATAL.encode() + b"\n"],  # chunked: pending prefix, then fatal
+    [b"x" * 250 + RSYNC_FATAL.encode() + b"\n"],  # long prefix
+    [b"x" * 50, b"x" * 50, RSYNC_FATAL.encode(), b"\n"],  # many small feeds
+]
+
+
+@pytest.mark.parametrize("feeds", OVERSIZED_FATAL_FEEDS)
+def test_a_continuation_chunk_of_an_oversized_line_is_never_proof(feeds):
+    cap = lc.LogCapture(open("/dev/null", "wb"), fatal=diag.fatal_receive_pattern("rsync"))
+    _, err = cap.make_framers()
+    err._max = 100
+    for data in feeds:
+        err.feed(data)
+    err.finish()
+    assert not cap.fatal_event.is_set()
+
+
+def test_framer_marks_only_the_first_frame_of_each_physical_line():
+    frames = _collect_frames([b"y" * 250 + b"\nshort\n"])
+    assert [c for _, c in frames] == [False, True, True, False]
+    assert _collect_frames([b"ab\n", b"cd\n"]) == [(b"ab\n", False), (b"cd\n", False)]
+
+
+def test_a_fatal_line_right_after_an_oversized_line_still_signals():
+    cap = lc.LogCapture(open("/dev/null", "wb"), fatal=diag.fatal_receive_pattern("rsync"))
+    _, err = cap.make_framers()
+    err._max = 100
+    err.feed(b"x" * 250 + b"\n")
+    assert not cap.fatal_event.is_set()
+    err.feed(RSYNC_FATAL.encode() + b"\n")
+    assert cap.fatal_event.is_set()
+
+
+@pytest.mark.asyncio
 async def test_healthy_quiet_and_slow_transfer_is_not_killed(
     sqlite_engine, tmp_path, monkeypatch, stub
 ):

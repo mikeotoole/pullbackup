@@ -119,6 +119,8 @@ class RunFatalReceive(RuntimeError):
 
 # Bound on the KILL sweep that proves a fatal run's group is empty.
 FATAL_REAP_SECONDS = 10.0
+# Poll interval while owners are held for a group that could not be proven gone.
+FATAL_HOLD_POLL_SECONDS = 1.0
 # How long a leader that printed a proven fatal line may take to exit by itself.
 FATAL_EXIT_GRACE_SECONDS = 1.0
 
@@ -684,6 +686,21 @@ async def _reap_fatal_group(proc: asyncio.subprocess.Process) -> bool:
         await asyncio.sleep(0.05)
 
 
+async def _hold_until_group_gone(proc: Optional[asyncio.subprocess.Process]) -> None:
+    """Keep sweeping KILL at an un-reaped group until it is proven empty.
+
+    Used only after an UNPROVEN fatal reap, while the run's owners are still
+    held. Returns once `killpg` reports no such group (proof)."""
+    if proc is None:
+        return
+    while True:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(FATAL_HOLD_POLL_SECONDS)
+
+
 async def _await_bounded_or_fatal(
     proc: asyncio.subprocess.Process,
     remaining: Optional[float],
@@ -1076,6 +1093,15 @@ async def _execute_run(run_id: int) -> int:
         # fire-and-forget notifications
         from . import notify
         asyncio.create_task(notify.dispatch(run_id))
+        if fatal_receive is not None and not fatal_receive.cleanup_proven:
+            # The run row is already terminal and honest. The group could not
+            # be proven gone, so a writer may still be alive: KEEP the
+            # destination, global slot and source held (an overlapping run
+            # against a live writer is the harm) until a later sweep proves
+            # the group empty. A cancellation or process exit ends the wait;
+            # in-memory ownership then dies with this process and startup
+            # recovery owns what remains.
+            await _hold_until_group_gone(proc)
         if cancellation is not None:
             raise cancellation
         return run_id
