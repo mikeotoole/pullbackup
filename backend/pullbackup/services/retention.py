@@ -399,7 +399,7 @@ def _global_source_guids(src, dest, blockers):
             snaps = entry[0]
             for s in snaps:
                 g = s.guid
-                if isinstance(g, str) and g:
+                if type(g) is str and g:  # exact built-in str: subclasses can lie about hash/eq
                     if strict:
                         guids.add(g)
                 elif strict or g is not None:

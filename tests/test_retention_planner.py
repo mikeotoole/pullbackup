@@ -921,7 +921,17 @@ def test_crosspath_plan_is_order_independent_and_digest_stable():
 
 
 _MIXED = {1: "a", "b": "c"}
-_BAD_EXTRA = [_MIXED, {"nested": {1: "a", "b": "c"}}, {(1, 2): "a"}]
+class _UnhashableStr(str):
+    __hash__ = None
+
+
+class _AlteredHashStr(str):
+    def __hash__(self):
+        return 0
+
+
+_BAD_EXTRA = [_MIXED, {"nested": {1: "a", "b": "c"}}, {(1, 2): "a"},
+              _UnhashableStr("GZ"), _AlteredHashStr("GUID1"), _AlteredHashStr("GZ")]
 
 
 @pytest.mark.parametrize("bad", [None, "", 7, ["G"], ("G",), {"G"}, b"G"] + _BAD_EXTRA)
