@@ -19,12 +19,15 @@ Contract under test:
 * a failed run never renews last_success.
 """
 import asyncio
+import json
 import random
 import tracemalloc
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from pullbackup.models import Run, RunState, Task
-from pullbackup.services import due, run_diagnostics as diag, scheduler
+from pullbackup.services import due, run_diagnostics as diag, runner, scheduler
 from pullbackup.services import log_capture as lc
 from sqlmodel import Session
 
@@ -527,3 +530,196 @@ def test_exit_zero_with_readable_clean_log_still_has_no_cause(tmp_path):
     p = tmp_path / "ok.log"
     p.write_bytes(b"Number of files: 1\n")
     assert diag.classify("rsync", 0, p).cause == ""
+
+
+PRUNE_DATASET = "cache/docker_remote/dst"
+CLEAN_TRANSFER = b"INFO: Sending incremental\n"
+
+
+def configured_task(engine, tmp_path, clock, task_type="syncoid", keep=3):
+    task = make_task(engine, tmp_path, make_source(engine), 0, clock.now,
+                     task_type=task_type, prune_keep_hourly=keep)
+    if task_type == "syncoid":
+        with Session(engine) as s:
+            row = s.get(Task, task)
+            row.remote_path, row.local_path = "tank/src", PRUNE_DATASET
+            s.commit()
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,tool,cause", [
+    ("full_log_sink", "syncoid", "unknown"),
+    ("sink_close", "syncoid", "unknown"),
+    ("first_read", "syncoid", "unknown"),
+    ("dying_pump", "syncoid", "unknown"),
+    ("unexpected_pump", "syncoid", "unknown"),
+    ("missing_log", "syncoid", "unknown"),
+    ("unreadable_log", "syncoid", "unknown"),
+    ("classifier_open", "rsync", "unknown"),
+    ("classifier_exception", "syncoid", "unknown"),
+    ("classifier_veto", "syncoid", "incomplete"),
+    ("skipped_stdout", "rsync", "incomplete"),
+    ("skipped_stderr", "rsync", "incomplete"),
+])
+async def test_exit_zero_evidence_vetoes_prune_before_it_is_invoked(
+    sqlite_engine, tmp_path, clock, scripted, monkeypatch, request, fault, tool, cause,
+):
+    task = configured_task(sqlite_engine, tmp_path, clock, tool)
+    last_success = clock.now - timedelta(days=1)
+    with Session(sqlite_engine) as s:
+        s.add(Run(task_id=task, state=RunState.success, started_at=last_success,
+                  finished_at=last_success, exit_code=0, log_filename="prior.log"))
+        s.commit()
+    scripted(out=CLEAN_TRANSFER, code=0)
+    if fault in {"full_log_sink", "dying_pump"}:
+        request.getfixturevalue(fault)
+    elif fault == "sink_close":
+        real_open = open
+
+        class FailingClose:
+            def __init__(self, real):
+                self._real = real
+
+            def __enter__(self):
+                return self._real
+
+            def __exit__(self, *exc):
+                self._real.close()
+                raise OSError("private close detail")
+
+        def open_log(path, mode):
+            # Model storage that cannot be written to even by the error path.
+            if mode == "ab":
+                raise OSError("private append detail")
+            return FailingClose(real_open(path, mode))
+
+        monkeypatch.setattr(runner, "open", open_log, raising=False)
+    elif fault == "first_read":
+        real_pump = lc._pump
+
+        async def pump(reader, framer):
+            async def broken_read(size):
+                raise OSError("private reader detail")
+
+            reader.read = broken_read
+            await real_pump(reader, framer)
+
+        monkeypatch.setattr(lc, "_pump", pump)
+    elif fault == "unexpected_pump":
+        async def crash_after_chunk(reader, framer):
+            chunk = await reader.read(lc.READ_SIZE)
+            if chunk:
+                framer.feed(chunk)
+            raise RuntimeError("private pump detail")
+
+        monkeypatch.setattr(lc, "_pump", crash_after_chunk)
+    elif fault == "missing_log":
+        settle = lc.LogCapture.settle
+
+        async def drop_log(capture):
+            await settle(capture)
+            Path(capture._sink.name).unlink()
+
+        monkeypatch.setattr(lc.LogCapture, "settle", drop_log)
+    elif fault == "unreadable_log":
+        read_text = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path.parent == runner.settings.log_dir:
+                raise PermissionError("private log detail")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+    elif fault == "classifier_open":
+        def denied_classifier_open(*args, **kwargs):
+            raise PermissionError("private classifier input detail")
+
+        monkeypatch.setattr(diag, "open", denied_classifier_open, raising=False)
+    elif fault == "classifier_exception":
+        def broken_classifier(*args):
+            raise RuntimeError("private classifier detail")
+
+        monkeypatch.setattr(diag, "classify", broken_classifier)
+    elif fault == "classifier_veto":
+        # Exercise the applicable Syncoid prune gate with a classified veto;
+        # the real skipped-file grammar (below) is rsync-specific.
+        def reject(tool, code, path):
+            return diag.Diagnostic(tool, "incomplete", f"{tool} exited 0: incomplete", exit_code=code)
+
+        monkeypatch.setattr(diag, "classify", reject)
+    else:
+        stream = {"skipped_stdout": "out", "skipped_stderr": "err"}[fault]
+        scripted(**{stream: b'skipping non-regular file "dev/x"\n'}, code=0)
+    prune_calls = []
+
+    async def prune(*args):
+        prune_calls.append(args)
+
+    monkeypatch.setattr(runner, "_prune_zfs_hourly", prune)
+    monkeypatch.setattr(runner.settings, "run_timeout_seconds", 5)
+    await scheduler._execute(task)
+    await asyncio.wait_for(drain(), timeout=12)
+    assert prune_calls == [], "prune was invoked without verified transfer output"
+    run = last_run(sqlite_engine, task)
+    assert run.state == RunState.failed and run.exit_code == 0
+    assert json.loads(run.diagnostic) == {"tool": tool, "cause": cause, "exit_code": 0}
+    assert run.error_message.startswith(f"{tool} exited 0: ")
+    assert len(run.error_message) < 150 and "private" not in run.error_message and "dev/x" not in run.error_message
+    if cause == "unknown":
+        assert run.error_message.endswith("completeness cannot be proven")
+    with Session(sqlite_engine) as s:
+        assert due.last_success_at(s, task).replace(tzinfo=None) == last_success.replace(tzinfo=None)
+    owed = debt(sqlite_engine, task)
+    assert owed.status == due.RETRY and owed.attempts == 1 and owed.run_id is None
+    assert owed.due_at.replace(tzinfo=None) == clock.now.replace(second=0, tzinfo=None)
+    assert not runner._active_destinations and not runner._run_owners
+    assert all(not lock.locked() for lock in runner._source_locks.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,keep", [("syncoid", 3), ("syncoid", 0), ("rsync", 3)])
+async def test_verified_transfer_precedes_eligible_prune_and_is_not_reclassified(
+    sqlite_engine, tmp_path, clock, scripted, monkeypatch, tool, keep,
+):
+    task = configured_task(sqlite_engine, tmp_path, clock, tool, keep)
+    scripted(out=CLEAN_TRANSFER if tool == "syncoid" else b"Total transferred file size: 10 bytes\n")
+    monkeypatch.setattr(runner.settings, "run_timeout_seconds", 5)
+    order = []
+    deadlines = []
+    real_classify = diag.classify
+    real_deadline = runner._run_deadline
+    maintenance_text = "maintenance-only marker"
+
+    def classify_transfer(task_type, exit_code, log_path):
+        text = log_path.read_text()
+        order.append(("qualify", task_type, exit_code, maintenance_text in text))
+        return real_classify(task_type, exit_code, log_path)
+
+    def run_deadline(timeout):
+        deadline = real_deadline(timeout)
+        deadlines.append((timeout, deadline))
+        return deadline
+
+    async def prune(dataset, count, log_path, deadline):
+        order.append(("prune", dataset, count, log_path, deadline))
+        with log_path.open("a") as log:
+            log.write(f"# {maintenance_text}\n")
+
+    monkeypatch.setattr(runner, "_run_deadline", run_deadline)
+    monkeypatch.setattr(diag, "classify", classify_transfer)
+    monkeypatch.setattr(runner, "_prune_zfs_hourly", prune)
+    await scheduler._execute(task)
+    await asyncio.wait_for(drain(), timeout=12)
+    run = last_run(sqlite_engine, task)
+    assert len(deadlines) == 1
+    timeout, deadline = deadlines[0]
+    assert timeout == 5 and deadline is not None
+    expected: list[tuple] = [("qualify", tool, 0, False)]
+    if tool == "syncoid" and keep:
+        expected.append(("prune", PRUNE_DATASET, keep, runner.settings.log_dir / run.log_filename, deadline))
+    assert order == expected
+    assert run.state == RunState.success and run.exit_code == 0 and not run.diagnostic
+    assert debt(sqlite_engine, task) is None
+    if tool == "rsync":
+        assert run.bytes_transferred == 10
