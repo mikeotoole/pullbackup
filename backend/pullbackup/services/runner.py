@@ -1011,12 +1011,45 @@ async def _execute_run(run_id: int) -> int:
                 logf.write(b"\n# runner cancelled; subprocess group terminated\n")
             exit_code = -1
         except Exception as e:  # subprocess launch / FS error
-            with open(log_path, "ab") as logf:
-                logf.write(f"\n# runner error: {e}\n".encode())
-            exit_code = -1
+            if exit_code == 0:
+                # Capture teardown (including closing the sink) can fail after
+                # the child exits. Keep its status; don't append to a failed sink.
+                capture_failed = True
+            else:
+                with open(log_path, "ab") as logf:
+                    logf.write(f"\n# runner error: {e}\n".encode())
+                exit_code = -1
 
-        # syncoid: optional snapshot prune on the destination dataset after a clean run
-        if prune_scope(task) is not None and exit_code == 0:
+        # Read and qualify transfer output before maintenance can act on it or
+        # append to it. Missing evidence must not masquerade as a clean log.
+        stats_error = False
+        try:
+            files, bytes_ = _parse_stats(log_path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            files = bytes_ = None
+            stats_error = True
+
+        qualification = None
+        if exit_code == 0:
+            if capture_failed:
+                qualification = run_diagnostics.unverifiable(
+                    task.task_type, 0, "the run log could not be fully captured"
+                )
+            elif stats_error:
+                qualification = run_diagnostics.unverifiable(
+                    task.task_type, 0, "the run log could not be read or processed"
+                )
+            else:
+                try:
+                    qualification = run_diagnostics.classify(task.task_type, 0, log_path)
+                except Exception:
+                    qualification = run_diagnostics.unverifiable(
+                        task.task_type, 0, "the run log could not be classified"
+                    )
+        verified_complete = qualification is not None and not qualification.cause
+
+        # Syncoid: optional legacy hourly prune on the destination root dataset.
+        if verified_complete and prune_scope(task) is not None:
             try:
                 await _prune_zfs_hourly(
                     task.local_path, task.prune_keep_hourly, log_path, deadline
@@ -1040,31 +1073,13 @@ async def _execute_run(run_id: int) -> int:
                 with open(log_path, "ab") as logf:
                     logf.write(f"\n# prune error: {e}\n".encode())
 
-        log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
-        files, bytes_ = _parse_stats(log_text)
-
         with Session(engine) as session:
             run = session.get(Run, run_id)
             run.finished_at = utcnow()
             run.exit_code = exit_code
             run.bytes_transferred = bytes_
             run.files_transferred = files
-            run.state = RunState.success if exit_code == 0 else RunState.failed
-            if exit_code == 0 and cancellation is None and timed_out_after is None:
-                if capture_failed:
-                    # The raw log is truncated, so neither "no skipped entries"
-                    # nor anything else can be proven: never success.
-                    zero = run_diagnostics.unverifiable(
-                        task.task_type, 0, "the run log could not be fully written"
-                    )
-                else:
-                    zero = run_diagnostics.classify(task.task_type, 0, log_path)
-                if zero.cause:
-                    # Exit 0 but entries were skipped: visibly incomplete, never
-                    # a success, so last_success/freshness is not renewed.
-                    run.state = RunState.failed
-                    run.error_message = zero.message
-                    run.diagnostic = zero.as_json()
+            run.state = RunState.success if verified_complete else RunState.failed
             if cancellation is not None:
                 # An OPERATOR cancellation gets its own terminal state, because
                 # `failed` would misreport a deliberate stop as a broken
@@ -1096,6 +1111,9 @@ async def _execute_run(run_id: int) -> int:
                 )
                 run.error_message = fatal_diag.message
                 run.diagnostic = fatal_diag.as_json()
+            elif qualification is not None and not verified_complete:
+                run.error_message = qualification.message
+                run.diagnostic = qualification.as_json()
             elif exit_code != 0:
                 diagnosis = run_diagnostics.classify(task.task_type, exit_code, log_path)
                 run.error_message = diagnosis.message

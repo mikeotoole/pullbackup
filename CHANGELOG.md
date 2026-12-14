@@ -24,10 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hourly/daily/weekly windows, recursive descendants, and default-deny
   protection of common bases/GUIDs, holds, clones, resumable receives and the
   newest restorable versions. Missing, stale or unenumerated inventory blocks
-  the whole plan. It performs no deletion and is not wired to the runner;
-  `_prune_zfs_hourly` is unchanged. See `docs/retention-planner.md`.
+  the whole plan. It performs no deletion and is not wired to the runner.
+  See `docs/retention-planner.md`.
 
 ### Fixed
+
+- Legacy Syncoid hourly pruning now waits until the runner verifies transfer
+  output, rather than relying on exit code zero alone. If the runner cannot
+  verify the output or classifies the transfer as incomplete, it records a
+  failed run without pruning or renewing successful-backup freshness. This
+  does not change retention scope or enable the lineage planner.
 
 - Uptime Kuma now reflects whether the newest *successful* backup is fresh,
   not whether the last attempt worked or the scheduler is alive. One shared,

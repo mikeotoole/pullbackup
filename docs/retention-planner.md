@@ -2,15 +2,18 @@
 
 `backend/pullbackup/services/retention.py` is the first deliverable of the
 lineage-safe retention fix. It **plans**; it deletes nothing, is not called by
-the runner, and the old `runner._prune_zfs_hourly` is unchanged.
+the runner, and is separate from the legacy `runner._prune_zfs_hourly`.
 
 ## Why
 
 `_prune_zfs_hourly` lists snapshots recursively but keeps only names that start
 with the task root's exact `zfs-auto-snap_hourly-` prefix. Child datasets and
-every other real snapshot family are therefore invisible to it, it knows
+every other real snapshot family are therefore invisible to it, and it knows
 nothing about lineage (a common base the next incremental send needs, holds,
-clones, a resumable receive), and it runs only after a successful transfer.
+clones, a resumable receive). When configured, the runner calls it only after
+it verifies the Syncoid transfer: exit zero alone is not sufficient if the
+captured output cannot be verified. That guard does not change which snapshots
+legacy pruning selects, wire in the planner, or authorize live cleanup.
 
 ## Policy
 
