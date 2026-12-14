@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 from pullbackup.models import Run, RunState, Task
-from pullbackup.services import due, run_diagnostics as diag, runner, scheduler
+from pullbackup.services import due, freshness, run_diagnostics as diag, runner, scheduler
 from pullbackup.services import log_capture as lc
 from sqlmodel import Session
 
@@ -537,8 +537,10 @@ CLEAN_TRANSFER = b"INFO: Sending incremental\n"
 
 
 def configured_task(engine, tmp_path, clock, task_type="syncoid", keep=3):
-    task = make_task(engine, tmp_path, make_source(engine), 0, clock.now,
-                     task_type=task_type, prune_keep_hourly=keep)
+    task = make_task(
+        engine, tmp_path, make_source(engine), 0, clock.now, task_type=task_type,
+        prune_keep_hourly=keep, schedule_baseline_at=clock.now - timedelta(seconds=45),
+    )
     if task_type == "syncoid":
         with Session(engine) as s:
             row = s.get(Task, task)
@@ -556,6 +558,7 @@ def configured_task(engine, tmp_path, clock, task_type="syncoid", keep=3):
     ("unexpected_pump", "syncoid", "unknown"),
     ("missing_log", "syncoid", "unknown"),
     ("unreadable_log", "syncoid", "unknown"),
+    ("invalid_stats", "syncoid", "unknown"),
     ("classifier_open", "rsync", "unknown"),
     ("classifier_exception", "syncoid", "unknown"),
     ("classifier_veto", "syncoid", "incomplete"),
@@ -631,6 +634,8 @@ async def test_exit_zero_evidence_vetoes_prune_before_it_is_invoked(
             return read_text(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "read_text", denied)
+    elif fault == "invalid_stats":
+        scripted(out=b"Number of regular files transferred: ,\n")
     elif fault == "classifier_open":
         def denied_classifier_open(*args, **kwargs):
             raise PermissionError("private classifier input detail")
@@ -670,6 +675,9 @@ async def test_exit_zero_evidence_vetoes_prune_before_it_is_invoked(
         assert run.error_message.endswith("completeness cannot be proven")
     with Session(sqlite_engine) as s:
         assert due.last_success_at(s, task).replace(tzinfo=None) == last_success.replace(tzinfo=None)
+        projected = freshness.project_task(s, s.get(Task, task), now=clock.now + timedelta(minutes=12))
+        assert projected.last_success_at == last_success
+        assert projected.state == freshness.STALE and projected.kuma_status == "down"
     owed = debt(sqlite_engine, task)
     assert owed.status == due.RETRY and owed.attempts == 1 and owed.run_id is None
     assert owed.due_at.replace(tzinfo=None) == clock.now.replace(second=0, tzinfo=None)
