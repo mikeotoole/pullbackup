@@ -15,7 +15,7 @@
     "cronstrue": "^2.50.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^7.18.2"
+    "react-router-dom": "^7.18.8"
   },
   "optionalDependencies": {
     "lightningcss-android-arm64": "1.33.0",
