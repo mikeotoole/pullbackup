@@ -33,8 +33,9 @@ npm run dev   # Vite proxies /api -> :8000
 Everything below must pass before a change is reviewable:
 
 ```bash
-# Backend tests
-uv run --project backend --with pytest --with pytest-asyncio pytest -q
+# Backend tests (plain shell: no env vars and no /data needed; tests/conftest.py
+# isolates the data directory and supplies the CI credential)
+uv run --python 3.13 --project backend --with pytest --with pytest-asyncio pytest -q
 
 # Frontend tests and build
 npm test --prefix frontend
