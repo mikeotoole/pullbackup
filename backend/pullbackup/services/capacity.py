@@ -424,8 +424,13 @@ async def low_space_sweep_job() -> None:
 
 
 def low_space_state(session: Session, task: Task):
-    """The stored LowSpaceState when this task's destination is currently low, else None."""
+    """The stored LowSpaceState when this task's destination is currently low, else None.
+
+    Only enabled tasks are swept, so a disabled task's stored state is stale and not shown.
+    """
     from ..models import LowSpaceState
 
+    if not task.enabled:
+        return None
     row = session.get(LowSpaceState, task.id)
     return row if row is not None and row.low else None

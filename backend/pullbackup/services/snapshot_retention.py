@@ -223,9 +223,13 @@ async def list_source_guids(task, source, deadline) -> Optional[dict]:
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", f"UserKnownHostsFile={settings.data_dir / 'known_hosts'}",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
             f"{user}@{host}", "zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid", *depth, remote,
         ]
-        rc, out = await run_command(argv, deadline)
+        loop = asyncio.get_running_loop()
+        bound = loop.time() + SOURCE_LISTING_TIMEOUT
+        listing_deadline = bound if deadline is None else min(deadline, bound)
+        rc, out = await run_command(argv, listing_deadline)
         if rc != 0:
             return None
         guids: dict = {}
@@ -234,7 +238,12 @@ async def list_source_guids(task, source, deadline) -> Optional[dict]:
             guids.setdefault(dataset, set()).add(guid)
         return guids
     except runner.RunTimeout:
-        raise
+        # Only the listing's own bound is "unavailable"; the run's deadline
+        # expiring is still the run's timeout.
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            raise
+        log.warning("source snapshot listing timed out for task %s", getattr(task, "id", None))
+        return None
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 - every failure is "unavailable"

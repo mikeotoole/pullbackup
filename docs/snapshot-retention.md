@@ -49,7 +49,8 @@ separately), over **all** snapshots whatever their name (`auto-`,
 A dataset whose `receive_resume_token` is set, or whose token cannot be read,
 is skipped entirely.
 
-If the source listing fails, or the source has no snapshots, only the rules
+If the source listing fails, times out (it has its own 120 s bound and ssh
+keep-alives, independent of the run deadline), or the source has no snapshots, only the rules
 and the newest-destination protection apply. A source deletion can never
 cause a destination deletion; it can only remove the `common-base` protection.
 
@@ -96,4 +97,10 @@ each enabled syncoid destination's `available`. The floor is
 of the task's last 10 successful runs)`. Entering low sends one Matrix notice
 and recovery sends one, through the existing notify path and only for tasks
 with `notify_matrix` on. While low, the task carries the
-`destination_space_low` advisory. A probe that fails changes nothing.
+`destination_space_low` advisory (shown only while the task is enabled, since
+only enabled tasks are probed). A probe that fails changes nothing.
+
+For syncoid runs `bytes_transferred` is the sum of the send sizes syncoid
+announces in the run log (`(~ 34.4 MB):`, binary units): an estimate, not a
+measured count; a run whose log announces none stores NULL and adds nothing to
+the floor.

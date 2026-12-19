@@ -717,6 +717,23 @@ async def _prune_zfs_hourly(
 _SYNCOID_BYTES = re.compile(r"(\d[\d.]*)\s*([KMGT]?)i?B(?:ytes)?\s+(?:sent|received|transferred)", re.I)
 _STATS_FILES = re.compile(r"Number of regular files transferred:\s+([\d,]+)")
 _STATS_BYTES = re.compile(r"Total transferred file size:\s+([\d,]+)\s+bytes")
+# syncoid announces each send as "Sending incremental a ... b (~ 34.4 MB):" (or
+# "Sending oldest full snapshot ... (~ 4.2 GB):", or "... (~ 3.2 GB remaining):"
+# when resuming). Binary units, as syncoid prints them.
+_SYNCOID_SEND_SIZE = re.compile(r"\(~\s*([\d.]+)\s*([KMGTP]?)B(?:\s+remaining)?\)\s*:")
+_SYNCOID_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50}
+
+
+def _parse_syncoid_bytes(log_text: str) -> Optional[int]:
+    """Sum of syncoid's announced send sizes (an estimate), or None when none."""
+    total = None
+    for number, unit in _SYNCOID_SEND_SIZE.findall(log_text):
+        try:
+            size = int(float(number) * _SYNCOID_UNITS[unit])
+        except ValueError:
+            continue
+        total = (total or 0) + size
+    return total
 
 
 def _parse_stats(log_text: str) -> tuple[Optional[int], Optional[int]]:
@@ -1123,7 +1140,9 @@ async def _execute_run(run_id: int) -> int:
         # append to it. Missing evidence must not masquerade as a clean log.
         stats_error = False
         try:
-            files, bytes_ = _parse_stats(log_path.read_text(errors="replace"))
+            files, bytes_ = _parse_stats(log_text := log_path.read_text(errors="replace"))
+            if task.task_type == "syncoid" and bytes_ is None:
+                bytes_ = _parse_syncoid_bytes(log_text)
         except (OSError, ValueError):
             files = bytes_ = None
             stats_error = True

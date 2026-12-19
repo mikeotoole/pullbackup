@@ -50,6 +50,8 @@ class FakeZfs:
         self.tokens: dict = {}   # dataset -> receive_resume_token
         self.src: dict = {}      # dataset -> [(name, guid)]
         self.src_fail = False
+        self.src_hang = False
+        self.ssh_deadlines: list = []
         self.calls: list = []
         self.hook = None         # optional callable(argv) invoked on every call
 
@@ -69,6 +71,12 @@ class FakeZfs:
         if self.hook:
             self.hook(argv)
         if argv[0] == "ssh":
+            if self.src_hang:  # never answers; honours the deadline like run_command does
+                loop = asyncio.get_running_loop()
+                self.ssh_deadlines.append(deadline)
+                while deadline is None or loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                raise runner.RunTimeout("fake ssh hung")
             if self.src_fail:
                 return 255, "ssh: connect to host failed"
             target = argv[-1]
@@ -170,6 +178,42 @@ async def test_a_source_without_snapshots_never_causes_destruction(fake, source_
     destroyed = {n for argv in fake.destroys for n in argv[2].partition("@")[2].split(",")}
     assert destroyed == set(names) - keep and len(destroyed) == 86
     assert result["source_listing"] is (source_state == "no_snapshots")
+
+
+@pytest.mark.asyncio
+async def test_a_hung_source_listing_is_unavailable_not_a_failure(fake, monkeypatch):
+    """The listing is bounded on its own; its timeout means 'no source protection'."""
+    monkeypatch.setattr(sr, "SOURCE_LISTING_TIMEOUT", 0.2)
+    names = mixed_names(fake)
+    fake.src_hang = True
+    loop = asyncio.get_running_loop()
+    run_deadline = loop.time() + 3600  # the shared run deadline is far away
+    started = loop.time()
+
+    result = await sr.apply_task(mk_task(), SOURCE, emitter()[1], run_deadline, "after_transfer")
+
+    assert loop.time() - started < 5, "bounded by the listing timeout, not the run deadline"
+    assert fake.ssh_deadlines and fake.ssh_deadlines[0] < run_deadline
+    assert result["source_listing"] is False
+    assert fake.remaining(ROOT) == {names[i] for i in EXPECTED_KEPT}
+
+
+@pytest.mark.asyncio
+async def test_the_run_deadline_expiring_during_the_listing_is_still_a_timeout(fake):
+    mixed_names(fake)
+    fake.src_hang = True
+    deadline = asyncio.get_running_loop().time() + 0.1
+    with pytest.raises(runner.RunTimeout):
+        await sr.plan_task(mk_task(), SOURCE, deadline)
+
+
+@pytest.mark.asyncio
+async def test_source_listing_ssh_has_keepalive_options(fake):
+    mixed_names(fake)
+    fake.src[REMOTE] = []
+    await sr.plan_task(mk_task(), SOURCE)
+    (ssh,) = [c for c in fake.calls if c[0] == "ssh"]
+    assert "ServerAliveInterval=15" in ssh and "ServerAliveCountMax=2" in ssh
 
 
 @pytest.mark.asyncio
@@ -557,6 +601,42 @@ async def test_retention_runs_after_every_successful_transfer(sqlite_engine, tmp
 
 
 @pytest.mark.asyncio
+async def test_a_hung_source_listing_does_not_fail_a_verified_transfer(sqlite_engine, tmp_path, monkeypatch, fake):
+    monkeypatch.setattr(sr, "SOURCE_LISTING_TIMEOUT", 0.2)
+    task = setup_run(sqlite_engine, tmp_path, monkeypatch, "echo sent",
+                     keep_daily=1, keep_weekly=0, keep_monthly=0)
+    retention_world(fake, tmp_path)
+    fake.src_hang = True
+    run = await run_to_end(sqlite_engine, task)
+    assert run.state == RunState.success, "the verified backup stays a success"
+    assert fake.remaining(ROOT) == {"s0"}, "retention still ran by its own rules"
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_pass_completes_and_releases_the_destination_when_the_source_hangs(
+        sqlite_engine, tmp_path, monkeypatch, fake):
+    monkeypatch.setattr(sr, "SOURCE_LISTING_TIMEOUT", 0.2)
+    task = setup_run(sqlite_engine, tmp_path, monkeypatch, "echo sent",
+                     keep_daily=1, keep_weekly=0, keep_monthly=0)
+    retention_world(fake, tmp_path)
+    fake.src_hang = True
+    low_probe(monkeypatch, 1000)
+    admission = await runner.admit_run(task.id)
+    assert not admission.accepted
+    for _ in range(300):
+        if fake.remaining(ROOT) == {"s0"}:
+            break
+        await asyncio.sleep(0.05)
+    assert fake.remaining(ROOT) == {"s0"}
+    for _ in range(100):
+        if task.id not in runner._recovery_tasks:
+            break
+        await asyncio.sleep(0.05)
+    assert task.id not in runner._recovery_tasks, "the pass finished instead of hanging"
+    assert not runner._active_destinations, "the destination exclusion was released"
+
+
+@pytest.mark.asyncio
 async def test_retention_off_when_all_three_are_null_and_legacy_prune_still_runs(
         sqlite_engine, tmp_path, monkeypatch, fake):
     task = setup_run(sqlite_engine, tmp_path, monkeypatch, "echo sent", prune_keep_hourly=1)
@@ -855,6 +935,34 @@ def test_floor_is_the_larger_of_configured_and_twice_the_largest_of_the_last_ten
         assert capacity.low_space_floor(s, s.get(Task, task.id)) == 500 * GIB, "configured wins when larger"
 
 
+@pytest.mark.parametrize("text,expected", [
+    ("Sending incremental p@a ... p@b (~ 34.4 MB):\n", int(34.4 * (1 << 20))),
+    ("Sending oldest full snapshot p@a (~ 4.2 GB):\n", int(4.2 * (1 << 30))),
+    ("Resuming interrupted zfs send/receive from p/a to q/a (~ 3 TB remaining):\n", 3 << 40),
+    ("(~ 12 KB):\n(~ 1 GB):\n", 12 * 1024 + (1 << 30)),
+    ("(~ 512 B):\n", 512),
+    ("Sending incremental p@a ... p@b (~ UNKNOWN):\n", None),
+    ("nothing announced\n", None),
+    ("", None),
+])
+def test_syncoid_announced_send_sizes_are_summed(text, expected):
+    assert runner._parse_syncoid_bytes(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_real_syncoid_run_records_its_size_and_that_raises_the_floor(
+        sqlite_engine, tmp_path, monkeypatch):
+    """Bytes derived through the real run path (fake syncoid output -> Run -> floor)."""
+    task = setup_run(sqlite_engine, tmp_path, monkeypatch,
+                     "echo 'Sending incremental p@a ... p@b (~ 300 GB):'; echo sent")
+    run = await run_to_end(sqlite_engine, task)
+    assert run.state == RunState.success
+    assert run.bytes_transferred == 300 * GIB
+    monkeypatch.setattr(settings, "low_space_floor_bytes", 200 * GIB)
+    with Session(sqlite_engine) as s:
+        assert capacity.low_space_floor(s, s.get(Task, task.id)) == 600 * GIB
+
+
 @pytest.mark.asyncio
 async def test_a_big_recent_transfer_raises_the_floor_that_triggers_the_alert(sqlite_engine, tmp_path):
     task = make_syncoid_task(sqlite_engine, tmp_path)
@@ -882,4 +990,23 @@ async def test_the_low_space_advisory_is_visible_while_low_and_gone_after_recove
         out = tasks_api._to_out(s.get(Task, task.id), s)
     assert any(a.code == capacity.LOW_SPACE_CODE for a in out.advisories)
     await capacity.low_space_sweep(probe=Probe(1000 * GIB), now=now, send=noop)
+    assert capacity.LOW_SPACE_CODE not in codes()
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_task_shows_no_stale_low_space_advisory(sqlite_engine, tmp_path):
+    task = make_syncoid_task(sqlite_engine, tmp_path)
+    noop = lambda b: asyncio.sleep(0)  # noqa: E731
+    await capacity.low_space_sweep(probe=Probe(10 * GIB), now=datetime(2026, 12, 18, tzinfo=timezone.utc), send=noop)
+
+    def codes():
+        with Session(sqlite_engine) as s:
+            return {a.code for a in advisories.lint_task(s, s.get(Task, task.id))}
+
+    assert capacity.LOW_SPACE_CODE in codes()
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task.id)
+        t.enabled = False
+        s.add(t)
+        s.commit()
     assert capacity.LOW_SPACE_CODE not in codes()
