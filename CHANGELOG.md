@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Name-agnostic, creation-time snapshot **retention** for syncoid destinations
+  (`keep_daily` / `keep_weekly` / `keep_monthly`): runs after every transfer,
+  before a transfer on a low destination and on the out-of-space path, never
+  mirrors source deletions, previewable at
+  `POST /api/tasks/{id}/retention/preview`, with a 15-minute low-space alert.
+  See `docs/snapshot-retention.md`.
+
 - Read-only **task insights** on every task (`advisories`, `queue_blocker`,
   `monitoring` in `GET /api/tasks`, shown on the task list): warnings derived
   from the real effective argv and prune policy (the "force full" option is

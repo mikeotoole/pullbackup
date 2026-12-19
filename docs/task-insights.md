@@ -30,6 +30,7 @@ copy of the rules:
 | `schedule_invalid`, `schedule_dom_and_dow` | the live APScheduler trigger (`due.next_occurrence`); both day fields restricted means *both* must match. |
 | `schedule_same_slot_same_source` | enabled peers on the same source with an identical cron. |
 | `cadence_shorter_than_service`, `source_demand_exceeds_cycle`, `demand_history_unknown` | last ten **successful** durations vs the cadence; failed and cancelled runs are not service history; no history is `demand_history_unknown`. |
+| `destination_space_low` | the 15-minute low-space sweep found the destination's `available` below the task's floor; see `docs/snapshot-retention.md`. |
 
 Disabled tasks keep the settings findings and skip schedule and demand.
 Staggering start times is never claimed to guarantee throughput: runs on one
