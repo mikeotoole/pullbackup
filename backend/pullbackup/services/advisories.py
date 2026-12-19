@@ -34,7 +34,7 @@ from typing import Optional
 from sqlmodel import Session, select
 
 from ..models import Source, Task
-from . import cadence, due, freshness, runner
+from . import cadence, capacity, due, freshness, runner
 
 CODES = (
     "syncoid_force_delete",
@@ -51,6 +51,7 @@ CODES = (
     "cadence_shorter_than_service",
     "source_demand_exceeds_cycle",
     "demand_history_unknown",
+    "destination_space_low",
 )
 SEVERITIES = ("warning", "info")
 
@@ -170,7 +171,7 @@ def _settings(task: Task, source: Optional[Source]) -> list:
                 "transferred.", {}))
 
     scope = runner.prune_scope(task)
-    if task.prune_keep_hourly and scope is None:
+    if task.prune_keep_hourly and scope is None and not runner.snapshot_retention.retention_enabled(task):
         out.append(Advisory(
             "retention_ignored", "warning",
             "The hourly snapshot retention count has no effect on this task: snapshot pruning does not run "
@@ -262,6 +263,15 @@ def lint_task(session: Session, task: Task, now: Optional[datetime] = None) -> l
     """Every advisory for `task`, in vocabulary order. Never writes."""
     source = session.get(Source, task.source_id)
     found = _settings(task, source)
+    low = capacity.low_space_state(session, task)
+    if low is not None:
+        gib = 1 << 30
+        found.append(Advisory(
+            capacity.LOW_SPACE_CODE, "warning",
+            f"The destination is low on space: {(low.available_bytes or 0) // gib} GiB available, below the "
+            f"{low.floor_bytes // gib} GiB floor (the larger of the configured floor and twice the biggest "
+            "recent transfer). Retention frees only what its rules allow.",
+            {"available_bytes": low.available_bytes, "floor_bytes": low.floor_bytes}))
     if task.enabled:
         found += _schedule_and_demand(session, task, now)
     return sorted(found, key=lambda a: CODES.index(a.code))

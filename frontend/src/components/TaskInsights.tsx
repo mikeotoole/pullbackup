@@ -34,6 +34,7 @@ export const ADVISORY_LABELS: Record<string, string> = {
   cadence_shorter_than_service: "runs take longer than the interval",
   source_demand_exceeds_cycle: "source is over-subscribed",
   demand_history_unknown: "no run history yet",
+  destination_space_low: "destination is low on space",
 };
 
 export const BLOCKER_KIND_LABELS: Record<string, string> = {

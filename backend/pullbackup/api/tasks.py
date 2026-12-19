@@ -17,6 +17,7 @@ from ..services import monitoring as monitoring_svc
 from ..services import queue_blocker as queue_blocker_svc
 from ..services import capacity as capacity_svc
 from ..services.runner import (
+    FORBIDDEN_SYNCOID_FLAG,
     admit_run,
     lifecycle_mutation_lock,
     start_admitted_run,
@@ -51,6 +52,9 @@ class TaskFields(BaseModel):
     syncoid_extra_args: str = ""
     syncoid_force_full: bool = False
     prune_keep_hourly: Optional[int] = Field(default=None, ge=1)
+    keep_daily: Optional[int] = Field(default=None, ge=0)
+    keep_weekly: Optional[int] = Field(default=None, ge=0)
+    keep_monthly: Optional[int] = Field(default=None, ge=0)
     archive: bool = True
     recursive: bool = True
     times: bool = True
@@ -77,6 +81,11 @@ class TaskIn(TaskFields):
         if self.task_type == "syncoid":
             validate_zfs_source(self.remote_path)
             validate_zfs_destination(self.local_path)
+            if any(
+                a.split("=", 1)[0] == FORBIDDEN_SYNCOID_FLAG
+                for a in self.syncoid_extra_args.split()
+            ):
+                raise ValueError(f"{FORBIDDEN_SYNCOID_FLAG} is not allowed")
         else:
             # rsync writes into the filesystem: the destination must resolve inside a
             # configured root, and no EXISTING component may be a symlink. This is the
@@ -102,6 +111,14 @@ class TaskIn(TaskFields):
             if pinned is not None:
                 pinned.close()
         return self
+
+
+class RetentionPreviewIn(BaseModel):
+    """Optional overrides so the form can preview unsaved counts."""
+
+    keep_daily: Optional[int] = Field(default=None, ge=0)
+    keep_weekly: Optional[int] = Field(default=None, ge=0)
+    keep_monthly: Optional[int] = Field(default=None, ge=0)
 
 
 class TaskOut(TaskFields):
@@ -453,6 +470,44 @@ async def update_task(task_id: int, data: TaskIn, session: Session = Depends(get
         await _sync_kuma(t, session, prev_kuma=prev_kuma, prev_cron=prev_cron, prev_enabled=prev_enabled)
         scheduler.upsert_job(t)
         return _to_out(t, session)
+
+
+@router.post("/{task_id}/retention/preview")
+async def retention_preview(
+    task_id: int,
+    data: Optional[RetentionPreviewIn] = None,
+    session: Session = Depends(get_session),
+):
+    """What retention WOULD keep and destroy. Read-only: lists snapshots (and the
+    source's GUIDs) and issues no destroy. Counts in the body override the stored
+    ones so the form can preview before saving."""
+    from ..services import runner, snapshot_retention
+
+    t = session.get(Task, task_id)
+    if not t:
+        raise HTTPException(404)
+    if t.task_type != "syncoid":
+        raise HTTPException(400, "retention applies only to ZFS replication tasks")
+    source = session.get(Source, t.source_id)
+    if not source:
+        raise HTTPException(400, "source not found")
+    probe = Task(**{k: getattr(t, k) for k in TaskFields.model_fields})
+    probe.id = t.id
+    if data is not None:
+        for k, v in data.model_dump(exclude_unset=True).items():
+            setattr(probe, k, v)
+    if not snapshot_retention.retention_enabled(probe):
+        raise HTTPException(400, "set at least one of keep_daily, keep_weekly, keep_monthly")
+    try:
+        deadline = runner._run_deadline(settings.run_timeout_seconds)
+        result = await snapshot_retention.plan_task(probe, source, deadline)
+    except Exception as e:  # noqa: BLE001 - a listing failure is reported, not a 500
+        log.warning("retention preview failed for task %s: %s", task_id, e)
+        raise HTTPException(502, "could not list destination snapshots")
+    return {
+        "source_listing": result["source_listing"],
+        "datasets": [p.as_dict() for p in result["datasets"]],
+    }
 
 
 @router.delete("/{task_id}", status_code=204)

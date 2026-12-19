@@ -165,6 +165,18 @@ def start() -> None:
         max_instances=1,
         coalesce=True,
     )
+    # Low-space alert: a read-only `zfs list` per syncoid destination, one
+    # Matrix notice entering low and one on recovery (capacity.low_space_sweep).
+    from . import capacity
+
+    sched.add_job(
+        capacity.low_space_sweep_job,
+        trigger=IntervalTrigger(seconds=max(60, int(settings.low_space_sweep_seconds))),
+        id="low-space-sweep",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     sched.start()
     # Starting counts as a beat. Without it every deploy reports a dead
     # scheduler for the first interval, which would teach an operator to

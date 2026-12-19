@@ -82,6 +82,9 @@
         "within_queue_budget": false
       },
       "id": 1,
+      "keep_daily": null,
+      "keep_monthly": null,
+      "keep_weekly": null,
       "kuma_enabled": true,
       "kuma_monitor_id": null,
       "kuma_push_token": null,
@@ -196,6 +199,9 @@
         "within_queue_budget": false
       },
       "id": 2,
+      "keep_daily": null,
+      "keep_monthly": null,
+      "keep_weekly": null,
       "kuma_enabled": false,
       "kuma_monitor_id": null,
       "kuma_push_token": null,
@@ -298,6 +304,9 @@
         "within_queue_budget": false
       },
       "id": 3,
+      "keep_daily": null,
+      "keep_monthly": null,
+      "keep_weekly": null,
       "kuma_enabled": true,
       "kuma_monitor_id": 3,
       "kuma_push_token": null,
@@ -352,7 +361,8 @@
       "schedule_same_slot_same_source",
       "cadence_shorter_than_service",
       "source_demand_exceeds_cycle",
-      "demand_history_unknown"
+      "demand_history_unknown",
+      "destination_space_low"
     ],
     "blocker_kinds": [
       "active_run",

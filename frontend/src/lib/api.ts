@@ -29,6 +29,9 @@ export type Task = {
   syncoid_extra_args: string;
   syncoid_force_full: boolean;
   prune_keep_hourly: number | null;
+  keep_daily?: number | null;
+  keep_weekly?: number | null;
+  keep_monthly?: number | null;
   archive: boolean;
   recursive: boolean;
   times: boolean;
@@ -248,6 +251,16 @@ async function postLogin(username: string, password: string): Promise<void> {
   throw new Error(`${r.status} ${await r.text()}`);
 }
 
+export interface RetentionPreview {
+  source_listing: boolean;
+  datasets: {
+    dataset: string;
+    skipped: string | null;
+    kept: { name: string; reasons: string[] }[];
+    candidates: string[];
+  }[];
+}
+
 export const api = {
   login: postLogin,
   logout: () => http<{ authenticated: boolean }>("/api/auth/logout", { method: "POST" }),
@@ -275,6 +288,9 @@ export const api = {
     http<Task>(`/api/tasks/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteTask: (id: number) => http<void>(`/api/tasks/${id}`, { method: "DELETE" }),
   runTask: (id: number) => http<{ queued: boolean }>(`/api/tasks/${id}/run`, { method: "POST" }),
+  /** Read-only: what retention would keep and destroy for the given counts. */
+  previewRetention: (id: number, body: { keep_daily?: number | null; keep_weekly?: number | null; keep_monthly?: number | null }) =>
+    http<RetentionPreview>(`/api/tasks/${id}/retention/preview`, { method: "POST", body: JSON.stringify(body) }),
 
   listRuns: (task_id?: number) =>
     http<Run[]>("/api/runs" + (task_id ? `?task_id=${task_id}` : "")),

@@ -17,7 +17,9 @@ from sqlmodel import Session, select
 from ..config import settings
 from ..db import engine
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
-from . import due, fs, log_capture, run_diagnostics
+from . import due, fs, log_capture, run_diagnostics, snapshot_retention
+
+FORBIDDEN_SYNCOID_FLAG = "--delete-target-snapshots"
 
 # concurrency control
 _global_sem = asyncio.Semaphore(settings.max_concurrent_runs)
@@ -459,7 +461,11 @@ def build_syncoid_args(task: Task, source: Source) -> list[str]:
     args.append("--sshoption=BatchMode=yes")
     args.append("--sshoption=ServerAliveInterval=30")
     if task.syncoid_extra_args.strip():
-        args.extend(task.syncoid_extra_args.split())
+        extra = task.syncoid_extra_args.split()
+        # Pullbackup never mirrors source deletions onto the destination.
+        if any(a.split("=", 1)[0] == FORBIDDEN_SYNCOID_FLAG for a in extra):
+            raise ValueError(f"{FORBIDDEN_SYNCOID_FLAG} is not allowed: destination retention never mirrors the source")
+        args.extend(extra)
     src = f"{user}@{host}:{remote_dataset}"  # remote ZFS dataset
     args.extend([src, destination])                          # local ZFS dataset
     return args
@@ -572,9 +578,92 @@ def prune_scope(task: Task) -> Optional[PruneScope]:
     description of it: pruning runs only for a syncoid task with a retention
     count, and only over `PRUNE_FAMILY_PREFIX` on the root destination dataset.
     """
-    if task.task_type == "syncoid" and task.prune_keep_hourly:
+    if (
+        task.task_type == "syncoid"
+        and task.prune_keep_hourly
+        and not snapshot_retention.retention_enabled(task)
+    ):
         return PruneScope(keep=task.prune_keep_hourly, family_prefix=PRUNE_FAMILY_PREFIX)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Name-agnostic retention (services/snapshot_retention.py), wired into the run.
+# ---------------------------------------------------------------------------
+
+async def _low_destination_space(task: Task) -> bool:
+    """True when the destination's `available` is below the task's low-space
+    floor. One read-only probe; any failure answers False (no retention on a
+    guess)."""
+    from . import capacity
+
+    try:
+        dataset = validate_zfs_destination(task.local_path)
+        timeout = max(1, int(settings.capacity_probe_timeout_seconds))
+        result = await asyncio.wait_for(
+            capacity.probe_datasets((dataset,), float(timeout)), timeout + 1
+        )
+        stat = result.stats.get(dataset)
+        if stat is None or stat.available is None:
+            return False
+        with Session(engine) as session:
+            return stat.available < capacity.low_space_floor(session, task)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_recovery_tasks: set = set()
+
+
+async def _run_retention(task: Task, source: Source, emit, deadline, trigger: str) -> None:
+    """Run name-agnostic retention; a failure is logged and never fails the run.
+    A timeout is the caller's to handle (RunTimeout propagates)."""
+    try:
+        await snapshot_retention.apply_task(task, source, emit, deadline, trigger)
+    except (RunTimeout, asyncio.CancelledError):
+        raise
+    except Exception as e:  # noqa: BLE001
+        emit(f"\n# retention error: {e}\n")
+
+
+def schedule_retention_recovery(task_id: int) -> None:
+    """Fire one retention-only pass for a task whose destination is too full to
+    receive. At most one in flight per task; takes the destination exclusion."""
+    if task_id in _recovery_tasks:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _recovery_tasks.add(task_id)
+    job = loop.create_task(_retention_recovery(task_id))
+    job.add_done_callback(lambda _t: _recovery_tasks.discard(task_id))
+
+
+async def _retention_recovery(task_id: int) -> None:
+    with Session(engine) as session:
+        task = session.get(Task, task_id)
+        source = session.get(Source, task.source_id) if task else None
+        if not task or not source or not snapshot_retention.retention_enabled(task):
+            return
+        session.expunge_all()
+    try:
+        key = _destination_key(task)
+        log_path = settings.log_dir / (
+            f"retention-task-{task_id}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.log"
+        )
+        # Run ids are positive; a negative holder id can never collide with one.
+        async with _destination_exclusion(-task_id, key):
+            deadline = _run_deadline(settings.run_timeout_seconds)
+            await snapshot_retention.apply_task(
+                task, source, snapshot_retention.file_emitter(log_path), deadline, "destination_full"
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - recovery is best effort and retried on the next probe
+        log.exception("retention recovery for task %s failed", task_id)
 
 
 async def _prune_zfs_hourly(
@@ -950,6 +1039,16 @@ async def _execute_run(run_id: int) -> int:
                 with open(log_path, "wb") as logf:
                     logf.write(f"# pullbackup run {run_id} ({task.task_type})\n# args: {' '.join(args)}\n\n".encode())
                     logf.flush()
+                    if snapshot_retention.retention_enabled(task) and await _low_destination_space(task):
+                        # Recovery BEFORE the transfer: a destination under its
+                        # low-space floor frees what retention allows first.
+                        # Written through this handle so the lines are not
+                        # overwritten by the transfer log that follows.
+                        await _run_retention(
+                            task, source, lambda text: logf.write(text.encode()), deadline, "low_space"
+                        )
+                        logf.flush()
+
                     # Separate pipes, framed into the log (log_capture): one
                     # merged fd let unterminated progress glue onto diagnostics.
                     capture = log_capture.LogCapture(
@@ -1048,6 +1147,50 @@ async def _execute_run(run_id: int) -> int:
                     )
         verified_complete = qualification is not None and not qualification.cause
 
+        # Out of space: a proven fatal receive (its group reaped) or a failed
+        # transfer whose log classifies as enospc. Classified HERE, before any
+        # retention text is appended to the log, and reused below.
+        failure_diag = None
+        if exit_code != 0 and cancellation is None and timed_out_after is None and fatal_receive is None:
+            try:
+                failure_diag = run_diagnostics.classify(task.task_type, exit_code, log_path)
+            except Exception:  # noqa: BLE001
+                failure_diag = None
+        out_of_space = (
+            cancellation is None
+            and timed_out_after is None
+            and (
+                (fatal_receive is not None and fatal_receive.cleanup_proven)
+                or (failure_diag is not None and failure_diag.cause == "enospc")
+                or (exit_code == 0 and qualification is not None and qualification.cause == "enospc")
+            )
+        )
+
+        # Name-agnostic retention (replaces the legacy hourly prune for tasks
+        # that set it): after every verified transfer, and on the out-of-space
+        # path so a full replica recovers without a successful transfer.
+        retention_trigger = None
+        if snapshot_retention.retention_enabled(task) and cancellation is None:
+            if verified_complete:
+                retention_trigger = "after_transfer"
+            elif out_of_space:
+                retention_trigger = "out_of_space"
+        if retention_trigger is not None:
+            try:
+                await _run_retention(
+                    task, source, snapshot_retention.file_emitter(log_path), deadline, retention_trigger
+                )
+            except RunTimeout:
+                with open(log_path, "ab") as logf:
+                    logf.write(
+                        f"\n# runner timeout after {timeout}s during retention; "
+                        f"subprocess group terminated\n".encode()
+                    )
+                if verified_complete:
+                    # Same as a hung legacy prune: the run did not finish.
+                    timed_out_after = timeout
+                    exit_code = -1
+
         # Syncoid: optional legacy hourly prune on the destination root dataset.
         if verified_complete and prune_scope(task) is not None:
             try:
@@ -1115,7 +1258,7 @@ async def _execute_run(run_id: int) -> int:
                 run.error_message = qualification.message
                 run.diagnostic = qualification.as_json()
             elif exit_code != 0:
-                diagnosis = run_diagnostics.classify(task.task_type, exit_code, log_path)
+                diagnosis = failure_diag or run_diagnostics.classify(task.task_type, exit_code, log_path)
                 run.error_message = diagnosis.message
                 run.diagnostic = diagnosis.as_json()
                 claim = diagnosis.coverage

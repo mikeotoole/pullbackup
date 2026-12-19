@@ -57,6 +57,12 @@ class Task(SQLModel, table=True):
     # out-of-sync replica; turn back off once it's tracking again.
     syncoid_force_full: bool = False     # --force-delete
     prune_keep_hourly: Optional[int] = None  # keep N newest zfs-auto-snap_hourly snaps on the dst dataset
+    # Name-agnostic destination retention (services/snapshot_retention.py). All
+    # NULL = off (the legacy hourly prune above applies); any set = on, and a
+    # NULL one keeps nothing of that kind.
+    keep_daily: Optional[int] = None
+    keep_weekly: Optional[int] = None
+    keep_monthly: Optional[int] = None
 
     # rsync flags — names mirror the TrueNAS form
     archive: bool = True
@@ -183,3 +189,17 @@ class CapacityCircuit(SQLModel, table=True):
     checked_at: datetime
     next_check_at: datetime
     failures: int = 0
+
+
+class LowSpaceState(SQLModel, table=True):
+    """Whether a syncoid task's destination is below its low-space floor (services/capacity.py).
+
+    One row per task; written by the read-only 15-minute sweep. `low` flips
+    notify exactly once per transition."""
+
+    task_id: int = Field(primary_key=True)
+    low: bool = False
+    available_bytes: Optional[int] = None
+    floor_bytes: int = 0
+    since: datetime
+    checked_at: datetime

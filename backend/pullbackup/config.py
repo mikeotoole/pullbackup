@@ -182,6 +182,10 @@ class Settings(BaseSettings):
     capacity_probe_timeout_seconds: int = 10
     capacity_probe_max_age_seconds: int = 60
     capacity_recheck_seconds: int = 300
+    # Low-space alert (capacity.low_space_sweep): the floor is the larger of
+    # this and 2x the biggest transfer of the task's last 10 successful runs.
+    low_space_floor_bytes: int = 200 << 30
+    low_space_sweep_seconds: int = 900
     # How many runs may execute at once. Bounded on purpose: the disks and the
     # uplink are shared, so unbounded parallel rsync/syncoid would thrash both.
     # Destination exclusion is enforced separately in the runner, so raising

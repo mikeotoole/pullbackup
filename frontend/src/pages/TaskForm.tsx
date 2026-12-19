@@ -31,6 +31,9 @@ const empty: Partial<Task> = {
   syncoid_extra_args: "",
   syncoid_force_full: false,
   prune_keep_hourly: null,
+  keep_daily: null,
+  keep_weekly: null,
+  keep_monthly: null,
   archive: true,
   recursive: true,
   times: true,
@@ -254,6 +257,7 @@ export function TaskForm() {
             <Field label="prune: keep N newest hourly snaps on dest (blank = no prune)">
               <input type="number" value={form.prune_keep_hourly ?? ""} onChange={e => set("prune_keep_hourly", e.target.value ? Number(e.target.value) : null)} placeholder="e.g. 24" />
             </Field>
+            <RetentionFields form={form} set={set} taskId={editing ? Number(id) : null} />
             <Field label="extra syncoid args (raw)">
               <input value={form.syncoid_extra_args ?? ""} onChange={e => set("syncoid_extra_args", e.target.value)} placeholder="--no-privilege-elevation --mbuffer-size=128M" />
             </Field>
@@ -308,6 +312,68 @@ function Section({ title, children }: { title: string; children: React.ReactNode
     <div className="bg-panel border border-border rounded p-4 space-y-3">
       <h2 className="text-sm font-semibold text-muted uppercase tracking-wider">{title}</h2>
       {children}
+    </div>
+  );
+}
+
+const RETENTION_KEYS = ["keep_daily", "keep_weekly", "keep_monthly"] as const;
+
+/**
+ * Name-agnostic destination retention. The counts keep the newest snapshot of
+ * each of the last N days/weeks/months that have one, whatever the snapshot is
+ * called; blank on all three = off. Preview is read-only: the server lists
+ * snapshots and returns what it WOULD keep and destroy; nothing is destroyed.
+ */
+function RetentionFields({ form, set, taskId }: {
+  form: Partial<Task>;
+  set: <K extends keyof Task>(k: K, v: Task[K]) => void;
+  taskId: number | null;
+}) {
+  const preview = useMutation({
+    mutationFn: () => api.previewRetention(taskId as number, {
+      keep_daily: form.keep_daily ?? null,
+      keep_weekly: form.keep_weekly ?? null,
+      keep_monthly: form.keep_monthly ?? null,
+    }),
+  });
+  const labels = { keep_daily: "keep daily", keep_weekly: "keep weekly", keep_monthly: "keep monthly" };
+  return (
+    <div className="space-y-2" data-testid="retention">
+      <div className="grid grid-cols-3 gap-2">
+        {RETENTION_KEYS.map(k => (
+          <Field key={k} label={labels[k]}>
+            <input type="number" min={0} aria-label={labels[k]} value={form[k] ?? ""}
+              onChange={e => set(k, e.target.value === "" ? null : Number(e.target.value))} placeholder="blank" />
+          </Field>
+        ))}
+      </div>
+      <div className="text-xs text-muted">
+        Keeps the newest snapshot of each of the last N days, ISO weeks and months that have one, whatever the
+        snapshot is called. Never mirrors source deletions. Blank on all three = off.
+      </div>
+      {taskId === null
+        ? <div className="text-xs text-muted">Save the task to preview what retention would remove.</div>
+        : <button type="button" className="btn-ghost" disabled={preview.isPending} onClick={() => preview.mutate()}>
+            {preview.isPending ? "previewing…" : "preview retention"}
+          </button>}
+      {preview.error && <div className="text-danger text-sm">{String((preview.error as Error).message)}</div>}
+      {preview.data && (
+        <div className="text-xs space-y-2" data-testid="retention-preview">
+          {!preview.data.source_listing && <div className="text-muted">source listing unavailable: only the rules and the newest snapshot protect</div>}
+          {preview.data.datasets.map(d => (
+            <div key={d.dataset}>
+              <div className="font-mono">{d.dataset}</div>
+              {d.skipped
+                ? <div>skipped: {d.skipped}</div>
+                : <>
+                    <div>kept {d.kept.length}, would destroy {d.candidates.length}</div>
+                    <ul>{d.kept.map(k => <li key={k.name} className="font-mono">keep {k.name} ({k.reasons.join(", ")})</li>)}</ul>
+                    <ul>{d.candidates.map(c => <li key={c} className="font-mono">destroy {c}</li>)}</ul>
+                  </>}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

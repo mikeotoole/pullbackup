@@ -312,6 +312,13 @@ async def admit(session: Session, task: Task, now: datetime) -> Decision:
     else:
         circuit = _open_circuit(session, dataset, verdict, now, circuit)
         decision = Decision(False, verdict, True, circuit)
+        if verdict.reason == INSUFFICIENT:
+            # A full replica must be able to recover by itself: this freshly
+            # probed block is bounded by `capacity_recheck_seconds`, so the
+            # retention-only pass it schedules is too.
+            from . import runner
+
+            runner.schedule_retention_recovery(task.id)
     session.commit()
     return decision
 
@@ -325,3 +332,100 @@ def circuit_for(session: Session, task: Task) -> Optional[CapacityCircuit]:
     except Exception:  # noqa: BLE001
         return None
     return None if dataset is None else session.get(CapacityCircuit, dataset)
+
+
+# ---------------------------------------------------------------------------
+# Low-space alert. Read-only: one `zfs list` per syncoid destination, never a
+# destroy. Distinct from the admission circuit above: the circuit blocks a
+# receiver that cannot receive AT ALL (`capacity_min_free_bytes`); this warns,
+# per task, while there is still room to act (`low_space_floor`).
+# ---------------------------------------------------------------------------
+
+LOW_SPACE_CODE = "destination_space_low"
+
+
+def low_space_floor(session: Session, task: Task) -> int:
+    """max(configured floor, 2x the largest transfer of the last 10 successes)."""
+    from sqlmodel import select
+
+    from ..models import Run, RunState
+
+    sizes = session.exec(
+        select(Run.bytes_transferred)
+        .where(Run.task_id == task.id, Run.state == RunState.success)
+        .order_by(Run.finished_at.desc())
+        .limit(10)
+    ).all()
+    largest = max((s for s in sizes if s), default=0)
+    return max(int(settings.low_space_floor_bytes), 2 * largest)
+
+
+async def low_space_sweep(*, probe: Optional[ProbeFn] = None, now: Optional[datetime] = None,
+                          send: Optional[Callable[[str], Awaitable[None]]] = None) -> list:
+    """Probe each enabled syncoid destination; notify ONCE on entering low and
+    ONCE on recovery. Returns the transitions as (task_id, "low" | "recovered").
+    A probe that fails or reports no `available` changes nothing (unknown is not
+    a transition)."""
+    from sqlmodel import select
+
+    from .. import db
+    from ..models import LowSpaceState
+    from . import notify
+
+    probe = probe or probe_datasets
+    send = send or notify._matrix_send
+    moment = due.aware(now or due._now())
+    timeout = max(1, int(settings.capacity_probe_timeout_seconds))
+    transitions: list = []
+    with Session(db.engine) as session:
+        for task in session.exec(select(Task).where(Task.enabled == True)).all():  # noqa: E712
+            try:
+                dataset = destination_dataset(task)
+                if dataset is None:
+                    continue
+                result = await asyncio.wait_for(probe((dataset,), float(timeout)), timeout + 1)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - unknown, not a transition
+                continue
+            stat = result.stats.get(dataset) if result is not None else None
+            if stat is None or stat.available is None:
+                continue
+            floor = low_space_floor(session, task)
+            low = stat.available < floor
+            row = session.get(LowSpaceState, task.id)
+            if row is None:
+                row = LowSpaceState(task_id=task.id, low=False, since=moment, checked_at=moment)
+            changed = row.low != low
+            if changed:
+                row.since = moment
+            row.low, row.available_bytes, row.floor_bytes, row.checked_at = low, stat.available, floor, moment
+            session.add(row)
+            session.commit()
+            if changed:
+                transitions.append((task.id, "low" if low else "recovered"))
+                if task.notify_matrix:
+                    gib = 1 << 30
+                    if low:
+                        body = (f"pullback: destination for task '{task.name}' is LOW on space: "
+                                f"{stat.available / gib:.0f} GiB available on {dataset}, floor {floor / gib:.0f} GiB")
+                    else:
+                        body = (f"pullback: destination for task '{task.name}' recovered: "
+                                f"{stat.available / gib:.0f} GiB available on {dataset}, floor {floor / gib:.0f} GiB")
+                    await send(body)
+    return transitions
+
+
+async def low_space_sweep_job() -> None:
+    try:
+        await low_space_sweep()
+    except Exception:  # noqa: BLE001 - a sweep failure must never reach the scheduler
+        log.exception("low-space sweep failed")
+
+
+def low_space_state(session: Session, task: Task):
+    """The stored LowSpaceState when this task's destination is currently low, else None."""
+    from ..models import LowSpaceState
+
+    row = session.get(LowSpaceState, task.id)
+    return row if row is not None and row.low else None
