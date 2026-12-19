@@ -29,17 +29,30 @@ from pullbackup import db as _db  # noqa: E402,F401
 
 # Record any attempt to open or create anything under /data. Audit hooks cannot
 # be removed; the per-test fixture below fails the test that made the attempt.
+import os  # noqa: E402
 import sys  # noqa: E402
 
 _DATA_ROOT = "/data"
 DATA_ACCESS_ATTEMPTS: list = []
 
 
+def _normalise(text, event):
+    if event == "sqlite3.connect" and text.startswith("file:"):
+        text = text[len("file:"):].split("?", 1)[0]
+    text = os.path.abspath(text)
+    while text.startswith("//"):
+        text = text[1:]
+    return text
+
+
 def _audit(event, args):
-    if event in ("open", "os.mkdir", "os.rename", "os.listdir", "os.scandir") and args:
+    # sqlite3.connect is audited separately: SQLite opens its file in C, which
+    # raises no 'open' event.
+    if event in ("open", "os.mkdir", "os.rename", "os.listdir", "os.scandir", "sqlite3.connect") and args:
         target = args[0]
         if isinstance(target, (str, bytes, Path)):
             text = target.decode(errors="replace") if isinstance(target, bytes) else str(target)
+            text = _normalise(text, event)
             if text == _DATA_ROOT or text.startswith(_DATA_ROOT + "/"):
                 DATA_ACCESS_ATTEMPTS.append((event, text))
 

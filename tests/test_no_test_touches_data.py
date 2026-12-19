@@ -2,9 +2,11 @@
 # Copyright (C) 2026 Mike O'Toole
 """conftest isolates settings.data_dir; nothing in the suite reaches /data."""
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
+import sqlalchemy
 
 from conftest import DATA_ACCESS_ATTEMPTS
 from pullbackup import db
@@ -32,6 +34,10 @@ def test_init_db_runs_without_touching_data():
         lambda: Path("/data/x").open("w"),
         lambda: Path("/data").mkdir(),
         lambda: os.listdir("/data"),
+        lambda: open("//data/x"),
+        lambda: sqlite3.connect("/data/x.db"),
+        lambda: sqlite3.connect("file:/data/x.db?mode=ro", uri=True),
+        lambda: sqlalchemy.create_engine("sqlite:////data/x.db").connect(),
     ],
 )
 def test_the_guard_records_an_attempt_to_reach_data(touch):
@@ -39,7 +45,7 @@ def test_the_guard_records_an_attempt_to_reach_data(touch):
     assert not DATA_ACCESS_ATTEMPTS
     try:
         touch()
-    except OSError:
+    except (OSError, sqlite3.Error, sqlalchemy.exc.SQLAlchemyError):
         pass
     assert DATA_ACCESS_ATTEMPTS
     del DATA_ACCESS_ATTEMPTS[:]  # this test made the attempt on purpose
