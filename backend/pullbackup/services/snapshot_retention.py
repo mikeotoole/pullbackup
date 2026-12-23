@@ -213,9 +213,15 @@ def _bounded_reason(text) -> str:
 
 
 def _unavailable(task, what: str, reason: str, rc=None):
-    reason = _bounded_reason(reason)
-    log.warning("source snapshot listing unavailable for task %s: %s%s: %s",
-                getattr(task, "id", None), what, "" if rc is None else f" (exit {rc})", reason)
+    # Never empty: what failed, the exit code if any, then the tail of the
+    # output, the whole capped at REASON_TAIL characters.
+    head = what if rc is None else f"{what} (exit {rc})"
+    tail = str(reason).strip()
+    if tail:
+        head += ": "
+        tail = tail[-max(REASON_TAIL - len(head), 0):]
+    reason = (head + tail)[-REASON_TAIL:]
+    log.warning("source snapshot listing unavailable for task %s: %s", getattr(task, "id", None), reason)
     return None, reason
 
 

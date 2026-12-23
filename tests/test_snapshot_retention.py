@@ -1062,6 +1062,37 @@ async def test_unavailable_listing_logs_task_id_and_a_bounded_reason(fake, monke
         assert "255" in rec.getMessage()
 
 
+async def _exit_255_silent(argv, deadline):
+    return 255, ""
+
+
+@pytest.mark.asyncio
+async def test_silent_failure_still_gives_a_non_empty_reason_everywhere(fake, monkeypatch, caplog):
+    mixed_names(fake)
+    _ssh_answers(fake, monkeypatch, _exit_255_silent)
+    task = mk_task()
+    task.id = 4242
+    with caplog.at_level("WARNING"):
+        result = await sr.plan_task(task, SOURCE, None)
+    reason = result["source_listing_error"]
+    assert reason and "255" in reason and len(reason) <= sr.REASON_TAIL
+    (rec,) = [r for r in caplog.records if r.levelname == "WARNING" and "4242" in r.getMessage()]
+    assert reason in rec.getMessage()
+    out, emit = emitter()
+    await sr.apply_task(task, SOURCE, emit, None, "after_transfer")
+    assert any(reason in line for line in out)
+
+
+def test_silent_failure_preview_body_has_a_reason(sqlite_engine, tmp_path, fake, monkeypatch):
+    client, auth = client_and_auth()
+    task = make_syncoid_task(sqlite_engine, tmp_path)
+    fake.add(ROOT, "s0", epoch(2026, 12, 18))
+    _ssh_answers(fake, monkeypatch, _exit_255_silent)
+    body = client.post(f"/api/tasks/{task.id}/retention/preview",
+                       json={"keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0}, auth=auth).json()
+    assert body["source_listing"] is False and "255" in body["source_listing_error"]
+
+
 @pytest.mark.asyncio
 async def test_available_listing_has_no_error_and_is_not_logged(fake, caplog):
     mixed_names(fake)
