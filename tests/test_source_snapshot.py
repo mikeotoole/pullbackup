@@ -322,24 +322,32 @@ def junk(monkeypatch):
     monkeypatch.setenv("STUB_LIST_JUNK", "1")
 
 
+def partial_listing():
+    """A valid newest snapshot line: a failed listing must not be believed even then."""
+    return f"drwxr-xr-x          4,096 2026/12/22 00:00:00 {stamp('auto-', NOW - timedelta(hours=1))}\n"
+
+
 def ssh_refused(monkeypatch):
     monkeypatch.setenv(
         "STUB_LIST_OVERRIDES",
-        json.dumps({"*": {"code": 255, "stderr": "ssh: connect to host source.example: Connection refused\n"}}),
+        json.dumps({"*": {"code": 255, "stdout": partial_listing(),
+                          "stderr": "ssh: connect to host source.example: Connection refused\n"}}),
     )
 
 
 def permission_denied(monkeypatch):
     monkeypatch.setenv(
         "STUB_LIST_OVERRIDES",
-        json.dumps({"*": {"code": 23, "stderr": 'rsync: [sender] opendir "x" failed: Permission denied (13)\n'}}),
+        json.dumps({"*": {"code": 23, "stdout": partial_listing(),
+                          "stderr": 'rsync: [sender] opendir "x" failed: Permission denied (13)\n'}}),
     )
 
 
 def missing_catalogue(monkeypatch):
     monkeypatch.setenv(
         "STUB_LIST_OVERRIDES",
-        json.dumps({"*": {"code": 23, "stderr": 'rsync: link_stat "x" failed: No such file or directory (2)\n'}}),
+        json.dumps({"*": {"code": 23, "stdout": partial_listing(),
+                          "stderr": 'rsync: link_stat "x" failed: No such file or directory (2)\n'}}),
     )
 
 
