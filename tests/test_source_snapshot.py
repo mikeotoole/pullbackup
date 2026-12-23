@@ -1004,6 +1004,20 @@ def test_api_rejects(api_roots, name):
         TaskIn(**payload(**API_REJECTS[name]))
 
 
+def test_api_bad_prefix_refusal_comes_from_the_shared_checker(api_roots, monkeypatch):
+    seen = []
+
+    def stub(task):
+        seen.append(task.source_snapshot_prefix)
+        return "shared-checker-problem"
+
+    monkeypatch.setattr(ss, "config_problem", stub)
+    with pytest.raises(ValidationError) as caught:
+        TaskIn(**payload(**{**ON, "source_snapshot_prefix": "auto-["}))
+    assert seen == ["auto-["]
+    assert "shared-checker-problem" in str(caught.value)
+
+
 def test_the_off_set_is_every_rsync_boolean_outside_the_allowlist():
     """Derived from the model: a boolean added to Task is not silently allowed.
 

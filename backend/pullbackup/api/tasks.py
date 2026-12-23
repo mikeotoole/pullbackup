@@ -104,8 +104,6 @@ class TaskIn(TaskFields):
             return
         if self.task_type == "syncoid":
             raise ValueError("source snapshots apply to rsync tasks only")
-        if not source_snapshot.PREFIX_PATTERN.fullmatch(prefix):
-            raise ValueError("source_snapshot_prefix must be 1-64 of A-Z a-z 0-9 _ . : -")
         if age is None:
             raise ValueError("source_snapshot_max_age_hours is required with a source snapshot prefix")
         problem = source_snapshot.config_problem(self)

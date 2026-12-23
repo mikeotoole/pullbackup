@@ -148,7 +148,9 @@ is `stale` (reason `no_snapshot_success`, `snapshot_too_old`, or
 `snapshot_age_invalid` for a stored maximum age outside 1 to 8760) when its latest
 successful snapshot run does not exist or is older than
 `source_snapshot_max_age_hours`, and Kuma is not told UP, whatever the schedule
-state.
+state. An invalid stored maximum age makes an enabled task stale on its own, even
+with a recent snapshot success; a task that is already stale keeps its existing
+reason.
 
 ## What Kuma DOWN means
 

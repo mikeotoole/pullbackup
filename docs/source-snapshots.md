@@ -95,7 +95,9 @@ data as of it.
 
 One rule, applied last, over every state except a disabled task. With the
 setting on, the task's data time is the snapshot time of its latest successful
-snapshot run. If there is no such run (including just after turning the setting
+snapshot run, but only while the latest successful run of any kind is a snapshot
+run; a later successful live-folder run supplies its own finish time instead (and,
+as the next sections say, does not make the task fresh). If there is no such run (including just after turning the setting
 on), or that snapshot is older than the maximum age, the task is `stale` and
 Uptime Kuma gets no UP, whatever the schedule says: a run that is queued,
 running, retrying or inside its grace, or a schedule that was just changed, does
@@ -111,8 +113,7 @@ separate reads:
 
 - The run list (the history endpoint, which returns only the most recent runs, 50
   by default) can show a newer run than the one the task's data time comes from:
-  a run still pending or running, a failed or cancelled run, or a successful
-  live-folder run from before the setting was turned on.
+  a run still pending or running, or a failed or cancelled run.
 - The reported last-success time (API, task list, Kuma message) comes from the
   newest successful run of any kind. If that run recorded a snapshot, the time is
   the snapshot's; if it is a live-folder run with no snapshot, it is that run's
