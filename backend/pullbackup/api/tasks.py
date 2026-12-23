@@ -21,6 +21,7 @@ from ..services.runner import (
     FORBIDDEN_SYNCOID_FLAG,
     admit_run,
     lifecycle_mutation_lock,
+    delete_overlap_problem,
     start_admitted_run,
     validate_zfs_destination,
     validate_zfs_source,
@@ -456,12 +457,16 @@ def list_tasks(session: Session = Depends(get_session)):
 
 @router.post("", response_model=TaskOut, status_code=201)
 async def create_task(data: TaskIn, session: Session = Depends(get_session)):
-    if not session.get(Source, data.source_id):
-        raise HTTPException(400, "source not found")
-    t = Task(**data.model_dump())
-    session.add(t)
-    session.commit()
-    session.refresh(t)
+    async with lifecycle_mutation_lock():
+        if not session.get(Source, data.source_id):
+            raise HTTPException(400, "source not found")
+        problem = delete_overlap_problem(session, Task(**data.model_dump()))
+        if problem:
+            raise HTTPException(422, problem)
+        t = Task(**data.model_dump())
+        session.add(t)
+        session.commit()
+        session.refresh(t)
     await _sync_kuma(t, session)
     scheduler.upsert_job(t)
     return _to_out(t, session)
@@ -481,6 +486,11 @@ async def update_task(task_id: int, data: TaskIn, session: Session = Depends(get
         t = session.get(Task, task_id)
         if not t:
             raise HTTPException(404)
+        problem = delete_overlap_problem(
+            session, Task(**data.model_dump()), exclude_id=task_id
+        )
+        if problem:
+            raise HTTPException(422, problem)
         if _has_active_run(session, task_id):
             unsafe = _unsafe_active_changes(t, data)
             if unsafe:

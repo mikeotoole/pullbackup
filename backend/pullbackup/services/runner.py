@@ -296,6 +296,55 @@ def _destination_key(task: Task) -> tuple[str, ...]:
     return ("fs", *fs.resolve_destination(task.local_path).parts)
 
 
+class DestinationOverlapError(Exception):
+    """A delete-enabled rsync destination contains (or is) another task's."""
+
+
+def delete_overlap_problem(
+    session: Session, task: Task, exclude_id: Optional[int] = None
+) -> Optional[str]:
+    """Why `task` may not be stored/run next to the other tasks, or None.
+
+    An rsync task with `delete` on removes everything in its destination that
+    the source lacks, including the destinations of OTHER tasks stored beneath
+    it. So refuse when one of the pair is a delete-enabled rsync task and the
+    two destinations are equal or one contains the other (whole-component
+    comparison after canonicalisation, rsync paths and ZFS datasets alike;
+    `backups` vs `backups-2` do not overlap). Disabled other tasks count. A
+    row whose destination cannot be resolved is skipped here: the destination
+    boundary refuses it on its own.
+    """
+    try:
+        mine = _destination_key(task)
+    except (ValueError, OSError, fs.PathNotAllowed):
+        return None
+    mine_deletes = task.task_type != "syncoid" and bool(task.delete)
+    for other in session.exec(select(Task)).all():
+        if other.id == exclude_id and exclude_id is not None:
+            continue
+        other_deletes = other.task_type != "syncoid" and bool(other.delete)
+        if not (mine_deletes or other_deletes):
+            continue
+        try:
+            theirs = _destination_key(other)
+        except (ValueError, OSError, fs.PathNotAllowed):
+            continue
+        if not _conflicts(mine, theirs):
+            continue
+        if mine_deletes:
+            return (
+                f"delete is on and this task's destination {task.local_path!r} "
+                f"equals or contains the destination of task {other.name!r} "
+                f"({other.local_path!r}); rsync --delete would remove it"
+            )
+        return (
+            f"this task's destination {task.local_path!r} is the same as or inside "
+            f"the destination of task {other.name!r} ({other.local_path!r}), which "
+            f"has delete on and would remove it"
+        )
+    return None
+
+
 def _conflicts(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     """True when one destination contains the other, in either direction.
 
@@ -1119,6 +1168,13 @@ async def _execute_run(run_id: int) -> int:
         snapshot_error: Optional[str] = None
         chosen: Optional[tuple[str, datetime]] = None
         try:
+            # A stored row that would be refused at the API fails here, before
+            # anything is opened or transferred: --delete must never reach
+            # another task's destination.
+            with Session(engine) as session:
+                overlap = delete_overlap_problem(session, task, exclude_id=task.id)
+            if overlap:
+                raise DestinationOverlapError(overlap)
             # Source-snapshot task: choose the snapshot BEFORE the destination is
             # opened, so a failure here leaves the destination untouched and no
             # transfer (hence no --delete) ever starts. SnapshotError is handled
@@ -1198,6 +1254,14 @@ async def _execute_run(run_id: int) -> int:
                 logf.write(
                     f"\n# runner timeout after {timeout}s; subprocess group "
                     f"terminated\n".encode()
+                )
+            exit_code = -1
+        except DestinationOverlapError as e:
+            snapshot_error = f"destination overlap: {e}"
+            with open(log_path, "wb") as logf:
+                logf.write(
+                    f"# pullbackup run {run_id} ({task.task_type})\n"
+                    f"# {snapshot_error}\n# no transfer was started\n".encode()
                 )
             exit_code = -1
         except source_snapshot.SnapshotError as e:
