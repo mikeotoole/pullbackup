@@ -1000,22 +1000,19 @@ async def _communicate_bounded(
         raise RunTimeout("prune") from None
 
 
-async def _select_source_snapshot(
+async def list_snapshot_catalogue(
     task: Task, source: Source, deadline: Optional[float]
-) -> tuple[str, datetime]:
-    """The newest matching source snapshot `(name, time UTC)`, or `SnapshotError`.
+) -> list:
+    """The entries of `<remote_path>.zfs/snapshot/`, or `SnapshotError`.
 
-    Fails closed. `remote_path` is the dataset root, so its `.zfs/snapshot/` is
-    listed once, with the transfer's SSH identity and remote rsync command
-    (`_remote_rsync_args`, from `use_sudo` alone): no new remote privilege. Any
-    listing failure ends the run; nothing searches elsewhere or falls back to
-    the live folder.
+    ONE listing for the run and for the save-time check of the API. It uses the
+    transfer's SSH identity and remote rsync command (`_remote_rsync_args`, from
+    `use_sudo` alone): no new remote privilege. Any failure is an error.
     """
     # A stored task that would be refused today fails here, before anything runs.
     problem = source_snapshot.config_problem(task.remote_path, task.aux_args or "")
     if problem:
         raise source_snapshot.SnapshotError(problem)
-    tz = source_snapshot.zone(task.source_snapshot_tz)
     argv = [
         "rsync",
         "--list-only",
@@ -1040,8 +1037,20 @@ async def _select_source_snapshot(
         raise source_snapshot.SnapshotError(
             f"could not list source snapshots (rsync exit {proc.returncode})"
         )
+    return source_snapshot.parse_listing((out or b"").decode(errors="replace"))
+
+
+async def _select_source_snapshot(
+    task: Task, source: Source, deadline: Optional[float]
+) -> tuple[str, datetime]:
+    """The newest matching source snapshot `(name, time UTC)`, or `SnapshotError`.
+
+    Fails closed: nothing searches elsewhere or falls back to the live folder.
+    """
+    tz = source_snapshot.zone(task.source_snapshot_tz)
+    entries = await list_snapshot_catalogue(task, source, deadline)
     return source_snapshot.choose(
-        source_snapshot.parse_listing((out or b"").decode(errors="replace")),
+        entries,
         task.source_snapshot_prefix,
         tz,
         utcnow(),
@@ -1145,8 +1154,8 @@ async def _execute_run(run_id: int) -> int:
                     logf.write(f"# pullbackup run {run_id} ({task.task_type})\n# args: {' '.join(args)}\n\n".encode())
                     if chosen is not None:
                         logf.write(
-                            f"# source snapshot: {chosen[0]} (taken {chosen[1]:%Y-%m-%d %H:%M} UTC); "
-                            f"this run holds data as of that snapshot, not newer\n\n".encode()
+                            f"# source snapshot selected: {chosen[0]} (taken {chosen[1]:%Y-%m-%d %H:%M} UTC); "
+                            f"copying from it has started\n\n".encode()
                         )
                     logf.flush()
                     if snapshot_retention.retention_enabled(task) and await _low_destination_space(task):

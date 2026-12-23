@@ -38,6 +38,7 @@ The contract is documented in docs/freshness.md. In one paragraph:
 Nothing in this module reads the wall clock: callers pass `now`.
 """
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Iterable, Optional
 
@@ -191,7 +192,30 @@ def _aware(value):
     return due.aware(value)
 
 
-def project(
+def project(*, data_max_age: Optional[timedelta] = None, **inputs) -> Freshness:
+    """The projection, with the data-age limit of a source-snapshot task applied.
+
+    EXPIRY IS AUTHORITATIVE: when the last success's snapshot (`data_at`) is
+    older than `data_max_age`, a task that would be fresh OR delayed is stale
+    (no UP), whatever is outstanding or still inside its grace: the next
+    occurrence's grace cannot make expired data any less expired. The owed
+    occurrence, deadline and audit fields of the underlying projection are kept;
+    an already stale result keeps its own (more specific) reason.
+    """
+    result = _project(**inputs)
+    success: Optional[SuccessInfo] = inputs.get("last_success")
+    if (
+        data_max_age is not None
+        and success is not None
+        and success.data_at is not None
+        and result.state in (FRESH, DELAYED)
+        and _aware(inputs["now"]) - _aware(success.data_at) > data_max_age  # type: ignore[operator]
+    ):
+        return replace(result, state=STALE, reason="snapshot_too_old", kuma_status=KUMA_STATUS[STALE])
+    return result
+
+
+def _project(
     *,
     cron: str,
     enabled: bool,
@@ -208,17 +232,14 @@ def project(
     attempts: int = 0,
     wait_reason: str = "",
     capacity_cause: Optional[str] = None,
-    data_max_age: Optional[timedelta] = None,
 ) -> Freshness:
-    """The projection. Pure: every input is a value the caller read.
+    """The schedule projection. Pure: every input is a value the caller read.
 
     Two separate things for a task that backs up from a source snapshot
-    (`last_success.data_at`, with `data_max_age` the task's maximum snapshot
-    age). SCHEDULE DEBT is as for any success: the run pays its occurrence by
-    its own `started_at`, even when the snapshot is older than that occurrence.
-    DATA TIME is the snapshot's: it is what `last_success_at` reports, and the
-    task is fresh only while `now - data_at <= data_max_age`; beyond that it is
-    stale (reason `snapshot_too_old`) and gets no UP.
+    (`last_success.data_at`). SCHEDULE DEBT is as for any success: the run pays
+    its occurrence by its own `started_at`, even when the snapshot is older than
+    that occurrence. DATA TIME is the snapshot's: it is what `last_success_at`
+    reports; `project` (above) applies the data-age limit on top of this.
     """
     now = _aware(now)
     identity = {}
@@ -246,13 +267,6 @@ def project(
         if started < epoch:
             # Nothing has succeeded under THIS schedule yet (edited/re-enabled).
             return Freshness(NOT_YET_DUE, "schedule_changed", KUMA_STATUS[NOT_YET_DUE], **identity)
-        if (
-            last_success.data_at is not None
-            and data_max_age is not None
-            and now - _aware(last_success.data_at) > data_max_age
-        ):
-            # The run was on time, but the data it holds is too old to call fresh.
-            return Freshness(STALE, "snapshot_too_old", KUMA_STATUS[STALE], occurrence_at=first, **identity)
         return Freshness(FRESH, "covered", KUMA_STATUS[FRESH], occurrence_at=first, **identity)
 
     following = due.next_occurrence(cron, first)

@@ -115,6 +115,26 @@ def link_following_option(aux_args: str) -> Optional[str]:
     return None
 
 
+# Long options after which rsync exits 0 without copying into the destination.
+NO_COPY_LONG_OPTIONS = (("--dry-run", 4), ("--list-only", 4), ("--only-write-batch", 4))
+
+
+def no_copy_option(aux_args: str) -> Optional[str]:
+    """The first option that makes rsync exit 0 WITHOUT copying, else None.
+
+    A run with one would look like a complete snapshot backup (exit 0) while the
+    destination never changed, so the snapshot's time must not be claimed.
+    """
+    for token in aux_args.split():
+        for full, minimum in NO_COPY_LONG_OPTIONS:
+            if _is_option(token, full, minimum):
+                return token
+        cluster = _short_cluster(token)
+        if cluster and "n" in cluster:
+            return token
+    return None
+
+
 def config_problem(remote_path: str, aux_args: str) -> Optional[str]:
     """Why a task cannot use a source snapshot, or None. API and run share this.
 
@@ -143,6 +163,9 @@ def config_problem(remote_path: str, aux_args: str) -> Optional[str]:
     bad = link_following_option(aux_args)
     if bad:
         return f"option {bad} follows symlinks and cannot be used with a source snapshot"
+    bad = no_copy_option(aux_args)
+    if bad:
+        return f"option {bad} makes rsync exit without copying and cannot be used with a source snapshot"
     return None
 
 

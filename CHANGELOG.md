@@ -15,7 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of the live folder, fails closed (no fallback to the live folder) and
   records the snapshot on the run. The last-success time shown and reported to
   Uptime Kuma is the snapshot time, and the task is fresh only while that is
-  within the maximum age. See `docs/source-snapshots.md`.
+  within the maximum age (expired data is stale even while a later occurrence
+  is queued or inside its grace). Saving such a task lists the source's
+  `.zfs/snapshot/` first and refuses it if that fails; no-copy options
+  (`-n`, `--dry-run`, `--list-only`) are refused. See `docs/source-snapshots.md`.
 
 - Name-agnostic, creation-time snapshot **retention** for syncoid destinations
   (`keep_daily` / `keep_weekly` / `keep_monthly`): runs after every transfer,

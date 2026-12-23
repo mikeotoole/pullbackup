@@ -23,11 +23,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from pullbackup import db
-from pullbackup.api.tasks import TaskIn
+from fastapi import HTTPException
+from pullbackup.api.tasks import TaskIn, _verify_snapshot_source, create_task, update_task
 from pullbackup.models import Run, RunState, Source, Task
-from pullbackup.services import freshness, fs, kuma_sync, runner, source_snapshot as ss
+from pullbackup.services import due, freshness, fs, kuma_sync, runner, source_snapshot as ss
 from pydantic import ValidationError
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from test_due_work import clock  # noqa: F401  (fixture)
 from test_run_admission import create_source_tasks, sqlite_engine  # noqa: F401
@@ -85,6 +86,9 @@ if "--list-only" in args:
 if not os.path.isdir(real):
     fail_missing()
 fd = int(args[-1].split("/")[4])
+if os.environ.get("STUB_TRANSFER_FAIL"):
+    sys.stderr.write("rsync error: error in rsync protocol data stream (code 12)\n")
+    sys.exit(12)
 try:
     dest = os.readlink("/proc/self/fd/%d" % fd)
 except OSError:
@@ -266,7 +270,7 @@ async def test_dataset_root_syncs_only_the_newest_snapshot(sqlite_engine, remote
     (transfer,) = transfers(remote)
     assert transfer[-2] == f"backup@source.example:{DATASET}.zfs/snapshot/{newest}/"
     log = (runner.settings.log_dir / run.log_filename).read_text()
-    assert f"# source snapshot: {newest} (taken " in log
+    assert f"# source snapshot selected: {newest} (taken " in log
 
 
 @pytest.mark.asyncio
@@ -377,6 +381,13 @@ FAILURES = {
     "stored_rsync_path": (put_fine, {"aux_args": "--rsync-path=/bin/rsync"}, None, 0),
     "stored_rsync_path_separate": (put_fine, {"aux_args": "--rsync-path /bin/rsync"}, None, 0),
     "stored_link_following": (put_fine, {"aux_args": "-L"}, None, 0),
+    # no-copy modes exit 0 without copying: refused, never a "successful" snapshot backup
+    "stored_dry_run": (put_fine, {"aux_args": "--dry-run"}, None, 0),
+    "stored_dry_run_short": (put_fine, {"aux_args": "-n"}, None, 0),
+    "stored_dry_run_in_cluster": (put_fine, {"aux_args": "-avn"}, None, 0),
+    "stored_dry_run_abbreviated": (put_fine, {"aux_args": "--dry"}, None, 0),
+    "stored_list_only": (put_fine, {"aux_args": "--list-only"}, None, 0),
+    "stored_only_write_batch": (put_fine, {"aux_args": "--only-write-batch=/tmp/b"}, None, 0),
     "stored_bad_zone": (put_fine, {"source_snapshot_tz": "Mars/Olympus"}, None, 0),
 }
 
@@ -408,6 +419,27 @@ async def test_a_failed_run_reports_no_snapshot_and_no_data_time(sqlite_engine, 
     # the catalogue now lists nothing, so the run fails; freshness has no success to report
     run = await execute(sqlite_engine, task_id)
     assert run.state == RunState.failed
+    with Session(sqlite_engine) as s:
+        f = freshness.project_task(s, s.get(Task, task_id), now=NOW)
+    assert f.last_success_at is None and not f.last_success_is_snapshot and f.kuma_status != "up"
+
+
+@pytest.mark.asyncio
+async def test_a_transfer_that_fails_after_selection_keeps_the_selection_but_claims_no_coverage(
+    sqlite_engine, remote, monkeypatch
+):
+    name = stamp("auto-", NOW - timedelta(hours=2))
+    remote.snapshot(name, {"a": "snapshot"})
+    sentinel(remote)
+    monkeypatch.setenv("STUB_TRANSFER_FAIL", "1")
+    task_id = configure(sqlite_engine, **SNAP)
+    run = await execute(sqlite_engine, task_id)
+    assert run.state == RunState.failed
+    assert run.source_snapshot == name and run.source_snapshot_at is not None  # selection is recorded
+    log = (runner.settings.log_dir / run.log_filename).read_text()
+    assert name in log and "selected" in log  # the log says which snapshot was chosen
+    assert "data as of" not in log and "holds data" not in log  # and claims no coverage
+    assert len(transfers(remote)) == 1
     with Session(sqlite_engine) as s:
         f = freshness.project_task(s, s.get(Task, task_id), now=NOW)
     assert f.last_success_at is None and not f.last_success_is_snapshot and f.kuma_status != "up"
@@ -518,10 +550,10 @@ def snapshot_success(started, snapshot_at, run_id=1):
     )
 
 
-def project(now, success, max_age=26, cron="10 2 * * *"):
+def project(now, success, max_age=26, cron="10 2 * * *", **extra):
     return freshness.project(
         cron=cron, enabled=True, now=now, epoch_at=datetime(2026, 1, 1, tzinfo=UTC), last_success=success,
-        data_max_age=timedelta(hours=max_age),
+        data_max_age=timedelta(hours=max_age), **extra,
     )
 
 
@@ -552,6 +584,38 @@ def test_the_age_limit_is_the_tasks_own_maximum(clock):
     assert project(now, ok, max_age=10).state == freshness.FRESH
     assert project(now + timedelta(seconds=1), ok, max_age=10).state == freshness.STALE
     assert project(now + timedelta(seconds=1), ok, max_age=11).state == freshness.FRESH
+
+
+EXPIRY = day(0, 0) + timedelta(hours=26)  # 24th 02:00
+
+
+@pytest.mark.parametrize(
+    "label, now_offset, kwargs",
+    [
+        ("inside_next_occurrence_grace", timedelta(minutes=11), {}),  # 02:11, next occurrence 02:10
+        ("next_occurrence_queued", timedelta(minutes=11), dict(due_status=due.DUE)),
+        ("next_occurrence_running", timedelta(minutes=11), dict(due_status=due.DISPATCHED, active_run=True)),
+        ("next_occurrence_retrying", timedelta(minutes=11), dict(due_status=due.RETRY, attempts=1)),
+        ("later_in_grace", timedelta(minutes=30), {}),
+    ],
+)
+def test_expired_data_is_stale_whatever_is_outstanding_or_in_grace(clock, label, now_offset, kwargs):
+    ok = snapshot_success(day(2, 10), day(0, 0))
+    now = EXPIRY + now_offset
+    expired = project(now, ok, **kwargs)
+    assert expired.state == freshness.STALE and expired.reason == "snapshot_too_old", label
+    assert expired.kuma_status == "down"  # never UP, never None
+    # the debt and the audit fields are kept; the original success stays paid
+    assert expired.occurrence_at == day(2, 10, d=24) and expired.deadline_at is not None
+    assert expired.last_success_at == day(0, 0) and expired.last_success_started_at == day(2, 10)
+    # the same moment with data still inside the limit is the ordinary grace state: expiry is the cause
+    assert project(now, ok, max_age=48, **kwargs).state == freshness.DELAYED, label
+
+
+def test_expired_data_that_is_already_stale_for_a_missed_run_keeps_that_reason(clock):
+    ok = snapshot_success(day(2, 10), day(0, 0))
+    late = project(day(2, 10, d=24) + timedelta(hours=20), ok)  # far past the next occurrence's grace
+    assert late.state == freshness.STALE and late.reason == "missed"
 
 
 def test_a_live_success_is_unchanged_by_the_snapshot_rules(clock):
@@ -659,6 +723,12 @@ API_REJECTS = {
     "rsync_path_with_sudo_set": {**ON, "use_sudo": True, "aux_args": "--rsync-path=x"},
     "copy_links": {**ON, "aux_args": "--copy-links"},
     "dash_L": {**ON, "aux_args": "-L"},
+    "dry_run": {**ON, "aux_args": "--dry-run"},
+    "dash_n": {**ON, "aux_args": "-n"},
+    "cluster_with_n": {**ON, "aux_args": "-avn"},
+    "dry_run_abbreviated": {**ON, "aux_args": "--dry"},
+    "list_only": {**ON, "aux_args": "--list-only"},
+    "only_write_batch": {**ON, "aux_args": "--only-write-batch=x"},
     "syncoid": {**ON, "task_type": "syncoid", "remote_path": "pool/x", "local_path": "cache/docker_remote/x"},
 }
 
@@ -681,6 +751,72 @@ API_ACCEPTS = {
 def test_api_accepts_a_dataset_root(api_roots, name):
     on = TaskIn(**payload(**{**ON, **API_ACCEPTS[name]}))
     assert (on.source_snapshot_prefix, on.source_snapshot_max_age_hours) == ("auto-", 26)
+
+
+# ---- save-time catalogue check (POST and PATCH): the source is asked, nothing is guessed
+
+
+def _task_count(engine):
+    with Session(engine) as s:
+        return len(s.exec(select(Task)).all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", [DATASET + "sub/", DATASET + "sub/deeper/", "/mnt/pool0/nothing/"])
+async def test_post_refuses_a_trailing_slash_path_with_no_snapshot_catalogue(sqlite_engine, remote, api_roots, path):
+    (create_source_tasks(sqlite_engine, count=1))
+    remote.put(f"{path}file.txt", "x")  # a real directory on the source, but no `.zfs/snapshot/` below it
+    before = _task_count(sqlite_engine)
+    with Session(sqlite_engine) as s:
+        with pytest.raises(HTTPException) as refused:
+            await create_task(TaskIn(**payload(remote_path=path, **ON)), s)
+    assert refused.value.status_code == 422 and refused.value.detail.startswith("source snapshot: ")
+    assert _task_count(sqlite_engine) == before  # nothing persisted
+    assert len(listings(remote)) == 1 and transfers(remote) == []
+
+
+@pytest.mark.asyncio
+async def test_patch_refuses_the_same_and_changes_nothing(sqlite_engine, remote, api_roots):
+    task_id = configure(sqlite_engine, remote_path=DATASET + "sub/")  # setting off
+    remote.put(f"{DATASET}sub/file.txt", "x")
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task_id)
+        before = (t.source_snapshot_prefix, t.source_snapshot_max_age_hours, t.remote_path)
+        body = TaskIn(**payload(source_id=t.source_id, local_path=t.local_path, remote_path=DATASET + "sub/", **ON))
+        with pytest.raises(HTTPException) as refused:
+            await update_task(task_id, body, s)
+    assert refused.value.status_code == 422
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task_id)
+        assert (t.source_snapshot_prefix, t.source_snapshot_max_age_hours, t.remote_path) == before
+
+
+@pytest.mark.asyncio
+async def test_save_accepts_a_dataset_root_whose_catalogue_lists(sqlite_engine, remote, api_roots):
+    (create_source_tasks(sqlite_engine, count=1))
+    remote.snapshot(stamp("auto-", NOW), {"a": "a"})
+    with Session(sqlite_engine) as s:
+        await _verify_snapshot_source(s, TaskIn(**payload(**ON)))
+    assert len(listings(remote)) == 1
+
+
+@pytest.mark.asyncio
+async def test_save_with_the_setting_off_never_contacts_the_source(sqlite_engine, remote, api_roots):
+    (create_source_tasks(sqlite_engine, count=1))
+    with Session(sqlite_engine) as s:
+        await _verify_snapshot_source(s, TaskIn(**payload(remote_path=DATASET + "sub/")))
+    assert remote.calls() == []
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_leaves_the_source_fields_alone_does_not_list_again(sqlite_engine, remote, api_roots):
+    task_id = configure(sqlite_engine, **SNAP)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task_id)
+        same = TaskIn(**payload(source_id=t.source_id, remote_path=DATASET, source_snapshot_prefix="auto-",
+                                source_snapshot_max_age_hours=30, name="renamed"))
+        await _verify_snapshot_source(s, same, current=t)
+    assert remote.calls() == []
 
 
 def test_api_defaults_off_and_leaves_existing_options_alone(api_roots):

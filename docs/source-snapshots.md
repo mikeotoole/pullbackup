@@ -43,9 +43,16 @@ a task already stored fails before it lists or transfers anything, unless:
   `--copy-links`, `--copy-unsafe-links`, `-k`, `--copy-dirlinks`): a symlink
   inside a snapshot can point at the live tree.
 
-The API cannot tell whether a path really is a dataset root. If it is not (a
-subdirectory, say), it has no `.zfs` directory, the listing below fails, and so
-does the run. Nothing then looks in a parent directory.
+- The extra options contain no option that makes rsync exit without copying
+  (`-n`, `--dry-run`, `--list-only`, `--only-write-batch`): such a run would
+  look like a finished backup while the destination never changed.
+
+The stored fields cannot show whether a path really is a dataset root, so when
+you save a task (create, or edit of the prefix, path, source or sudo setting)
+the API lists `<remote_path>.zfs/snapshot/` on the source, the same way a run
+does, and refuses to save if that listing fails. A subdirectory has no `.zfs`
+directory, so it is refused. A task already stored that stops listing fails at
+run time instead. Nothing ever looks in a parent directory.
 
 Because the path ends in `/`, rsync's transfer root is the same as for the
 live folder, so excludes, `--delete` and the rest of the options behave exactly
@@ -67,7 +74,13 @@ dataset root either way.
 4. Copies `<remote_path>.zfs/snapshot/<name>/` with the task's options and
    records the snapshot name and time on the run.
 
-A failed run leaves the destination as it was.
+The failures in step 3 happen before the destination is opened, so those runs
+leave the destination as it was. A failure after the copy has started (the
+network drops, rsync errors, the run is cancelled) gives no such assurance:
+files may already have been written or, with `--delete`, removed. The one case
+proven to delete nothing is a snapshot directory that is already gone when rsync
+starts (see "Accepted limit"). The run log records which snapshot was selected,
+but a failed or cancelled run never claims data as of it.
 
 ## Freshness
 
@@ -84,7 +97,9 @@ snapshot time (00:00 in the example, not the 02:40 the run finished), and the
 Kuma message says "data as of" instead of "finished". The task counts as fresh
 only while the snapshot is no more than the maximum age old. After that it is
 stale (reason `snapshot_too_old`) and Uptime Kuma gets no UP, even though the
-run itself was on time. Nothing displays or claims data newer than the snapshot.
+run itself was on time. This holds whatever else is outstanding: a later
+occurrence that is queued, running or still inside its grace does not make
+expired data less stale. Nothing displays or claims data newer than the snapshot.
 
 The run page shows the selected snapshot for any run that got as far as
 choosing one. It says "data as of" only for a run that succeeded.

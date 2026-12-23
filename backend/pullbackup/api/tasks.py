@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Mike O'Toole
+import asyncio
 import logging
 from datetime import datetime
 from typing import Optional, Union
@@ -13,6 +14,7 @@ from ..db import get_session
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
 from ..services import cadence, dispatcher, due, freshness, fs, kuma, kuma_sync, scheduler
 from ..services import source_snapshot
+from ..services import runner as runner_svc
 from ..services import advisories as advisories_svc
 from ..services import monitoring as monitoring_svc
 from ..services import queue_blocker as queue_blocker_svc
@@ -441,6 +443,37 @@ def _unsafe_active_changes(task: Task, data: TaskIn) -> list[str]:
     )
 
 
+# Fields whose change makes the stored catalogue check stale; an edit of any
+# other field (enabled, schedule, ...) does not re-contact the source.
+_SNAPSHOT_SOURCE_FIELDS = ("source_snapshot_prefix", "source_id", "remote_path", "use_sudo", "task_type")
+SNAPSHOT_CHECK_SECONDS = 60
+
+
+async def _verify_snapshot_source(session: Session, data: TaskIn, current: Optional[Task] = None) -> None:
+    """Refuse to SAVE a source-snapshot task whose `.zfs/snapshot/` cannot be listed.
+
+    The stored fields cannot show whether `remote_path` is really a dataset root,
+    so the source is asked, once, with the run's own listing (same SSH identity
+    and remote rsync command). A listing that fails for any reason is a 422 and
+    nothing is persisted. No path-depth guess stands in for this. A stored task
+    that later stops listing still fails closed at run time.
+    """
+    if not source_snapshot.enabled(data):
+        return
+    if current is not None and all(getattr(current, f) == getattr(data, f) for f in _SNAPSHOT_SOURCE_FIELDS):
+        return
+    source = session.get(Source, data.source_id)
+    if source is None:
+        raise HTTPException(400, "source not found")
+    probe = Task(**data.model_dump())
+    try:
+        deadline = asyncio.get_running_loop().time() + SNAPSHOT_CHECK_SECONDS
+        await runner_svc.list_snapshot_catalogue(probe, source, deadline)
+    except Exception as error:  # noqa: BLE001 - any failure to list is a refusal
+        detail = str(error) if isinstance(error, source_snapshot.SnapshotError) else type(error).__name__
+        raise HTTPException(422, f"source snapshot: {detail}") from None
+
+
 @router.get("", response_model=list[TaskOut])
 def list_tasks(session: Session = Depends(get_session)):
     return [_to_out(t, session) for t in session.exec(select(Task)).all()]
@@ -450,6 +483,7 @@ def list_tasks(session: Session = Depends(get_session)):
 async def create_task(data: TaskIn, session: Session = Depends(get_session)):
     if not session.get(Source, data.source_id):
         raise HTTPException(400, "source not found")
+    await _verify_snapshot_source(session, data)
     t = Task(**data.model_dump())
     session.add(t)
     session.commit()
@@ -482,6 +516,7 @@ async def update_task(task_id: int, data: TaskIn, session: Session = Depends(get
                     "cannot be changed until it finishes: " + ", ".join(unsafe),
                 )
         prev_cron = t.cron
+        await _verify_snapshot_source(session, data, current=t)
         prev_enabled = t.enabled
         prev_kuma = t.kuma_enabled
         for k, v in data.model_dump().items():
