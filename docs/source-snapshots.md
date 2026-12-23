@@ -31,33 +31,26 @@ to be newer than it is.
 ## What the task must look like
 
 With a prefix set, the API refuses to save the task, and a run that finds such
-a task already stored fails before it lists or transfers anything, unless:
+a task already stored fails before it lists or transfers anything, unless the
+task stays inside an ALLOWLIST. There is no list of forbidden options: anything
+not named here is refused.
 
-- `remote_path` is the dataset root itself, is absolute, and ends in `/`
-  (for example `/mnt/pool0/gitea/`). It has no `..` and no `/./`.
-- The extra options contain no `-R` / `--relative`.
-- The extra options contain no `--rsync-path`. The remote rsync command is
-  `sudo /usr/bin/rsync` when `use_sudo` is on and plain `rsync` when it is off,
-  and nothing else decides it.
-- The extra options contain no option that follows symlinks (`-L`,
-  `--copy-links`, `--copy-unsafe-links`, `-k`, `--copy-dirlinks`): a symlink
-  inside a snapshot can point at the live tree.
+- `remote_path` ends in `/` (for example `/mnt/pool0/gitea/`) and has no `/./`.
+- Only the structured options of the Gitea task may be on: `archive`,
+  `recursive`, `times`, `delete`, `preserve_xattrs`, `use_sudo`, and a
+  bandwidth limit. The other rsync switches (`compress`, `quiet`,
+  `preserve_permissions`, `delay_updates`) must be off. Note that a new task has
+  `compress` and `delay_updates` on, so switch them off when you turn this on.
+- `exclude_patterns` is empty.
+- `aux_args` is empty or made only of `--info=...` tokens.
 
-- The extra options contain no option that makes rsync exit without copying
-  (`-n`, `--dry-run`, `--list-only`, `--only-write-batch`): such a run would
-  look like a finished backup while the destination never changed.
+This is a static check of the saved fields. The API does not contact the
+source. Whether `remote_path` really is a dataset root is learned when a run
+lists `<remote_path>.zfs/snapshot/`: a wrong path makes that listing fail and
+the run fails. Nothing ever looks in a parent directory.
 
-The stored fields cannot show whether a path really is a dataset root, so when
-you save a task (create, or edit of the prefix, path, source or sudo setting)
-the API lists `<remote_path>.zfs/snapshot/` on the source, the same way a run
-does, and refuses to save if that listing fails. A subdirectory has no `.zfs`
-directory, so it is refused. A task already stored that stops listing fails at
-run time instead. Nothing ever looks in a parent directory.
-
-Because the path ends in `/`, rsync's transfer root is the same as for the
-live folder, so excludes, `--delete` and the rest of the options behave exactly
-as they do on the live source. An exclude such as `/cache` is anchored at the
-dataset root either way.
+The remote rsync command is `sudo /usr/bin/rsync` when `use_sudo` is on and
+plain `rsync` when it is off, for the listing and the transfer alike.
 
 ## What a run does
 
@@ -77,46 +70,47 @@ dataset root either way.
 The failures in step 3 happen before the destination is opened, so those runs
 leave the destination as it was. A failure after the copy has started (the
 network drops, rsync errors, the run is cancelled) gives no such assurance:
-files may already have been written or, with `--delete`, removed. The one case
-proven to delete nothing is a snapshot directory that is already gone when rsync
-starts (see "Accepted limit"). The run log records which snapshot was selected,
-but a failed or cancelled run never claims data as of it.
+files may already have been written or, with `--delete`, removed. The run log
+records which snapshot was selected, but a failed or cancelled run never claims
+data as of it.
 
 ## Freshness
 
-Two separate things.
+One rule, applied last, over every state except a disabled task. With the
+setting on, the task's data time is the snapshot time of its latest successful
+snapshot run. If there is no such run (including just after turning the setting
+on), or that snapshot is older than the maximum age, the task is `stale` and
+Uptime Kuma gets no UP, whatever the schedule says: a run that is queued,
+running, retrying or inside its grace, or a schedule that was just changed, does
+not make old data fresh. Reasons: `no_snapshot_success`, `snapshot_too_old`. A
+task that is already stale for another reason keeps that reason. Successful runs
+of the live folder from before the setting was turned on are still shown as
+history; they do not make the task fresh.
 
-**Is the backup on time?** A successful run pays the schedule occurrence it
-belongs to, as any success does. It does so even when its snapshot is older than
-that occurrence: a run at 02:10 that copied the 00:00 snapshot pays the 02:10
-occurrence. That is intended.
+Separately, a successful run pays the schedule occurrence it belongs to, as any
+success does. It does so even when its snapshot is older than that occurrence:
+a run at 02:10 that copied the 00:00 snapshot pays the 02:10 occurrence. That is
+intended.
 
-**How new is the data?** The data is as old as the snapshot. The task's last
-success time in the API, the task list and the Uptime Kuma message is the
-snapshot time (00:00 in the example, not the 02:40 the run finished), and the
-Kuma message says "data as of" instead of "finished". The task counts as fresh
-only while the snapshot is no more than the maximum age old. After that it is
-stale (reason `snapshot_too_old`) and Uptime Kuma gets no UP, even though the
-run itself was on time. This holds whatever else is outstanding: a later
-occurrence that is queued, running or still inside its grace does not make
-expired data less stale. Nothing displays or claims data newer than the snapshot.
+The task's last-success time in the API, the task list and the Uptime Kuma
+message is the snapshot time (00:00 in the example, not the 02:40 the run
+finished), and the Kuma message says "data as of" instead of "finished".
 
 The run page shows the selected snapshot for any run that got as far as
 choosing one. It says "data as of" only for a run that succeeded.
 
-## Accepted limit
+## Accepted risk
 
-The run picks the newest snapshot. The source keeps seven dailies, so the
-newest is the last one to be destroyed, and deleting it while a run is copying
-it is not handled specially. If the snapshot directory is gone when rsync
-starts, rsync fails and, because it never reads a source, deletes nothing at the
-destination. That is proved with the real `rsync` in
-`tests/test_source_snapshot.py`. A snapshot destroyed part-way through a copy
-ends the copy with an rsync error and the run fails.
+The snapshot being destroyed during a run is accepted and has NO outcome
+guarantee: the run may fail, and files may already have been written or deleted.
+Only one case is shown to be safe: a source directory that is missing when rsync
+starts deletes nothing at the destination, because rsync reads no source and
+fails. `tests/test_source_snapshot.py` shows that with the real `rsync`.
 
 ## Turning it on
 
-Edit the task: set a prefix, a maximum age (hours) and the time zone, and make
-sure `remote_path` is the dataset root with a trailing `/`. Setting the prefix
-back to empty turns it off; the age is then cleared. Nothing changes for tasks
-that never set a prefix.
+Edit the task: set a prefix, a maximum age (hours) and the time zone, make sure
+`remote_path` ends in `/`, and switch off compress and delay updates. Until the
+first successful snapshot run the task shows as stale. Setting the prefix back
+to empty turns it off; the age is then cleared. Nothing changes for tasks that
+never set a prefix.

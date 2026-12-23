@@ -23,12 +23,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from pullbackup import db
-from fastapi import HTTPException
-from pullbackup.api.tasks import TaskIn, _verify_snapshot_source, create_task, update_task
+from pullbackup.api.tasks import TaskIn
 from pullbackup.models import Run, RunState, Source, Task
-from pullbackup.services import due, freshness, fs, kuma_sync, runner, source_snapshot as ss
+from pullbackup.services import due, freshness, kuma_sync, runner, source_snapshot as ss
 from pydantic import ValidationError
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from test_due_work import clock  # noqa: F401  (fixture)
 from test_run_admission import create_source_tasks, sqlite_engine  # noqa: F401
@@ -37,7 +36,9 @@ UTC = timezone.utc
 DENVER = ZoneInfo("America/Denver")
 NOW = datetime.now(UTC)
 DATASET = "/mnt/pool0/gitea/"
-SNAP = dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=30)
+# The Gitea task's shape: the model's other booleans (compress, delay_updates) are off.
+OFF = dict(compress=False, delay_updates=False)
+SNAP = dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=30, **OFF)
 
 STUB = r'''#!__PY__
 import fcntl, json, os, shutil, stat, sys
@@ -374,21 +375,20 @@ FAILURES = {
     # stored configurations the API would refuse: fail before any listing or transfer
     "stored_no_trailing_slash": (put_fine, {"remote_path": DATASET.rstrip("/")}, None, 0),
     "stored_dot_slash_marker": (put_fine, {"remote_path": "/mnt/pool0/./gitea/"}, None, 0),
-    "stored_dotdot": (put_fine, {"remote_path": "/mnt/pool0/../pool0/gitea/"}, None, 0),
-    "stored_relative_path": (put_fine, {"remote_path": "mnt/pool0/gitea/"}, None, 0),
-    "stored_R": (put_fine, {"aux_args": "-R"}, None, 0),
-    "stored_relative": (put_fine, {"aux_args": "--relative"}, None, 0),
-    "stored_rsync_path": (put_fine, {"aux_args": "--rsync-path=/bin/rsync"}, None, 0),
-    "stored_rsync_path_separate": (put_fine, {"aux_args": "--rsync-path /bin/rsync"}, None, 0),
-    "stored_link_following": (put_fine, {"aux_args": "-L"}, None, 0),
-    # no-copy modes exit 0 without copying: refused, never a "successful" snapshot backup
-    "stored_dry_run": (put_fine, {"aux_args": "--dry-run"}, None, 0),
-    "stored_dry_run_short": (put_fine, {"aux_args": "-n"}, None, 0),
-    "stored_dry_run_in_cluster": (put_fine, {"aux_args": "-avn"}, None, 0),
-    "stored_dry_run_abbreviated": (put_fine, {"aux_args": "--dry"}, None, 0),
-    "stored_list_only": (put_fine, {"aux_args": "--list-only"}, None, 0),
-    "stored_only_write_batch": (put_fine, {"aux_args": "--only-write-batch=/tmp/b"}, None, 0),
     "stored_bad_zone": (put_fine, {"source_snapshot_tz": "Mars/Olympus"}, None, 0),
+    # the allowlist: representative options outside it
+    **{
+        f"stored_{label}": (put_fine, fields, None, 0)
+        for label, fields in {
+            "version": {"aux_args": "--version"},
+            "existing": {"aux_args": "--existing"},
+            "files_from": {"aux_args": "--files-from=/tmp/list"},
+            "exclude_aux": {"aux_args": "--exclude=x"},
+            "exclude_patterns": {"exclude_patterns": "/skip.txt\n"},
+            "compress_on": {"compress": True},
+            "info_then_other": {"aux_args": "--info=progress2 --partial"},
+        }.items()
+    },
 }
 
 
@@ -523,7 +523,7 @@ async def test_a_run_reads_the_name_in_the_task_zone(sqlite_engine, remote):
     name = stamp("auto-", NOW - timedelta(hours=3), DENVER)  # written in Denver local time
     remote.snapshot(name, {"a": "a"})
     task_id = configure(sqlite_engine, source_snapshot_tz="America/Denver",
-                        source_snapshot_prefix="auto-", source_snapshot_max_age_hours=5)
+                        source_snapshot_prefix="auto-", source_snapshot_max_age_hours=5, **OFF)
     ok = await execute(sqlite_engine, task_id)
     assert ok.state == RunState.success, ok.error_message
     shutil.rmtree(remote.dest)
@@ -550,10 +550,20 @@ def snapshot_success(started, snapshot_at, run_id=1):
     )
 
 
-def project(now, success, max_age=26, cron="10 2 * * *", **extra):
+_UNSET = object()
+
+
+def project(now, success, max_age=26, cron="10 2 * * *", snapshot_at=_UNSET, **extra):
+    """Project with the setting ON (max_age hours) or OFF (max_age=None).
+
+    `snapshot_at` is the latest successful SNAPSHOT run's time; by default the
+    time carried by `success`, if any.
+    """
+    if snapshot_at is _UNSET:
+        snapshot_at = None if success is None else success.data_at
     return freshness.project(
         cron=cron, enabled=True, now=now, epoch_at=datetime(2026, 1, 1, tzinfo=UTC), last_success=success,
-        data_max_age=timedelta(hours=max_age), **extra,
+        data_max_age=None if max_age is None else timedelta(hours=max_age), snapshot_at=snapshot_at, **extra,
     )
 
 
@@ -618,12 +628,54 @@ def test_expired_data_that_is_already_stale_for_a_missed_run_keeps_that_reason(c
     assert late.state == freshness.STALE and late.reason == "missed"
 
 
-def test_a_live_success_is_unchanged_by_the_snapshot_rules(clock):
+def test_a_live_success_with_the_setting_off_is_unchanged(clock):
+    live = freshness.SuccessInfo(run_id=1, started_at=day(2, 10), finished_at=day(2, 40))
+    f = project(day(3, 0), live, max_age=None)
+    assert f.state == freshness.FRESH and f.last_success_at == day(2, 40) and not f.last_success_is_snapshot
+    # off: no age limit and no snapshot requirement, however old the data
+    assert project(day(2, 10, d=24) + timedelta(minutes=5), live, max_age=None).state == freshness.DELAYED
+
+
+def test_no_snapshot_success_yet_is_stale_with_no_up_and_live_history_is_still_shown(clock):
+    # just after opting in: the only success is a live run
     live = freshness.SuccessInfo(run_id=1, started_at=day(2, 10), finished_at=day(2, 40))
     f = project(day(3, 0), live)
-    assert f.state == freshness.FRESH and f.last_success_at == day(2, 40) and not f.last_success_is_snapshot
-    # a (huge) max age has nothing to measure without snapshot data
-    assert project(day(23, 0), live, max_age=1).state == freshness.FRESH
+    assert (f.state, f.reason, f.kuma_status) == (freshness.STALE, "no_snapshot_success", "down")
+    assert f.last_success_at == day(2, 40) and not f.last_success_is_snapshot  # history, as history
+    never = project(day(3, 0), None)
+    assert (never.state, never.kuma_status) == (freshness.STALE, "down")
+
+
+def test_first_snapshot_success_makes_it_fresh(clock):
+    ok = snapshot_success(day(2, 10), day(0, 0))
+    f = project(day(3, 0), ok)
+    assert (f.state, f.kuma_status) == (freshness.FRESH, "up")
+
+
+def test_expired_after_a_schedule_change_is_still_stale(clock):
+    ok = snapshot_success(day(2, 10), day(0, 0))
+    now = EXPIRY + timedelta(minutes=1)
+    # a schedule change moves the epoch to now: the schedule alone says "not yet due"
+    changed = freshness.project(
+        cron="30 4 * * *", enabled=True, now=now, epoch_at=now, last_success=ok,
+        data_max_age=timedelta(hours=26), snapshot_at=ok.data_at,
+    )
+    assert (changed.state, changed.reason, changed.kuma_status) == (freshness.STALE, "snapshot_too_old", "down")
+    same_but_fresh = freshness.project(
+        cron="30 4 * * *", enabled=True, now=now, epoch_at=now, last_success=ok,
+        data_max_age=timedelta(hours=48), snapshot_at=ok.data_at,
+    )
+    assert same_but_fresh.state != freshness.STALE  # the expiry is the cause
+
+
+def test_a_disabled_task_stays_disabled_whatever_the_snapshot(clock):
+    for snapshot_at in (None, day(0, 0)):
+        f = freshness.project(
+            cron="10 2 * * *", enabled=False, now=EXPIRY + timedelta(days=3),
+            epoch_at=datetime(2026, 1, 1, tzinfo=UTC), last_success=None,
+            data_max_age=timedelta(hours=26), snapshot_at=snapshot_at,
+        )
+        assert (f.state, f.kuma_status) == (freshness.DISABLED, None)
 
 
 def test_kuma_reason_uses_the_snapshot_time_and_never_says_finished(clock):
@@ -650,6 +702,32 @@ def test_project_task_reads_the_snapshot_from_the_run_and_the_limit_from_the_tas
         stale = freshness.project_task(s, t, now=day(0, 0) + timedelta(hours=26, seconds=1))
     assert (fresh.state, fresh.last_success_at, fresh.last_success_is_snapshot) == ("fresh", day(0, 0), True)
     assert (stale.state, stale.reason) == ("stale", "snapshot_too_old")
+
+
+def test_project_task_opting_in_with_live_history_is_stale_until_the_first_snapshot_success(sqlite_engine, clock):
+    (task,) = create_source_tasks(sqlite_engine, count=1)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task.id)
+        t.cron, t.schedule_epoch_at = "10 2 * * *", datetime(2026, 1, 1)
+        s.add(t)
+        s.add(Run(task_id=t.id, state=RunState.success, started_at=datetime(2026, 12, 23, 2, 10),
+                  finished_at=datetime(2026, 12, 23, 2, 40)))  # a live run
+        s.commit()
+        t = s.get(Task, task.id)
+        off = freshness.project_task(s, t, now=day(3, 0))
+        t.source_snapshot_prefix, t.source_snapshot_max_age_hours = "auto-", 26
+        s.add(t)
+        s.commit()
+        on = freshness.project_task(s, t, now=day(3, 0))
+        s.add(Run(task_id=t.id, state=RunState.success, started_at=datetime(2026, 12, 23, 2, 50),
+                  finished_at=datetime(2026, 12, 23, 2, 55), source_snapshot="auto-2026-12-23_00-00",
+                  source_snapshot_at=datetime(2026, 12, 23, 0, 0)))
+        s.commit()
+        first = freshness.project_task(s, t, now=day(3, 0))
+    assert off.state == "fresh" and off.kuma_status == "up"  # setting off: unchanged
+    assert (on.state, on.reason, on.kuma_status) == ("stale", "no_snapshot_success", "down")
+    assert on.last_success_at == day(2, 40) and not on.last_success_is_snapshot  # live history still shown
+    assert (first.state, first.kuma_status, first.last_success_at) == ("fresh", "up", day(0, 0))
 
 
 def test_the_recovery_point_shown_with_a_blocker_is_the_snapshot_time(sqlite_engine):
@@ -695,12 +773,12 @@ def api_roots(monkeypatch):
     monkeypatch.setattr(runner.settings, "zfs_dest_roots", "cache/docker_remote")
 
 
-ON = dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26)
+ON = dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26, **OFF)
 API_REJECTS = {
-    "prefix_without_age": dict(source_snapshot_prefix="auto-"),
-    "age_without_prefix": dict(source_snapshot_max_age_hours=26),
-    "age_zero": dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=0),
-    "age_too_large": dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=24 * 365 + 1),
+    "prefix_without_age": dict(source_snapshot_prefix="auto-", **OFF),
+    "age_without_prefix": dict(source_snapshot_max_age_hours=26, **OFF),
+    "age_zero": dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=0, **OFF),
+    "age_too_large": dict(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=24 * 365 + 1, **OFF),
     "prefix_slash": {**ON, "source_snapshot_prefix": "a/b"},
     "prefix_space": {**ON, "source_snapshot_prefix": "a b"},
     "prefix_too_long": {**ON, "source_snapshot_prefix": "x" * 65},
@@ -710,26 +788,33 @@ API_REJECTS = {
     "no_trailing_slash": {**ON, "remote_path": "/mnt/pool0/gitea"},
     "subdirectory_without_slash": {**ON, "remote_path": "/mnt/pool0/gitea/sub"},
     "dot_slash_marker": {**ON, "remote_path": "/mnt/pool0/./gitea/"},
-    "dotdot": {**ON, "remote_path": "/mnt/pool0/../gitea/"},
-    "relative_path": {**ON, "remote_path": "mnt/pool0/gitea/"},
-    "dash_R": {**ON, "aux_args": "-R"},
-    "cluster_with_R": {**ON, "aux_args": "-avR"},
-    "long_relative": {**ON, "aux_args": "--relative"},
-    "relative_abbreviated": {**ON, "aux_args": "--rel"},
-    "rsync_path_equals": {**ON, "aux_args": "--rsync-path=/bin/rsync"},
-    "rsync_path_separate": {**ON, "aux_args": "--rsync-path /bin/rsync"},
-    "rsync_path_abbreviated": {**ON, "aux_args": "--rsync-pa=x"},
-    "rsync_path_after_other_options": {**ON, "aux_args": "--partial --rsync-path=x"},
-    "rsync_path_with_sudo_set": {**ON, "use_sudo": True, "aux_args": "--rsync-path=x"},
-    "copy_links": {**ON, "aux_args": "--copy-links"},
-    "dash_L": {**ON, "aux_args": "-L"},
-    "dry_run": {**ON, "aux_args": "--dry-run"},
-    "dash_n": {**ON, "aux_args": "-n"},
-    "cluster_with_n": {**ON, "aux_args": "-avn"},
-    "dry_run_abbreviated": {**ON, "aux_args": "--dry"},
-    "list_only": {**ON, "aux_args": "--list-only"},
-    "only_write_batch": {**ON, "aux_args": "--only-write-batch=x"},
     "syncoid": {**ON, "task_type": "syncoid", "remote_path": "pool/x", "local_path": "cache/docker_remote/x"},
+    # the allowlist: options outside it, as aux args, patterns, and booleans left on
+    **{
+        f"aux_{label}": {**ON, "aux_args": aux}
+        for label, aux in {
+            "version": "--version",
+            "existing": "--existing",
+            "files_from": "--files-from=/tmp/list",
+            "files_from_separate": "--files-from /tmp/list",
+            "exclude": "--exclude=x",
+            "include": "--include=x",
+            "relative": "-R",
+            "rsync_path": "--rsync-path=/bin/rsync",
+            "copy_links": "-L",
+            "dry_run": "--dry-run",
+            "list_only": "--list-only",
+            "partial": "--partial",
+            "info_then_other": "--info=progress2 --partial",
+            "other_then_info": "--partial --info=progress2",
+            "info_lookalike": "--information=x",
+            "info_without_equals": "--info",
+            "info_inside_other_option": "--log-file=--info=x",
+        }.items()
+    },
+    "exclude_patterns": {**ON, "exclude_patterns": "/skip.txt"},
+    "exclude_patterns_second_line": {**ON, "exclude_patterns": "\n  \n/skip.txt\n"},
+    **{f"{name}_on": {**ON, name: True} for name in ss.MUST_BE_OFF},
 }
 
 
@@ -739,11 +824,26 @@ def test_api_rejects(api_roots, name):
         TaskIn(**payload(**API_REJECTS[name]))
 
 
+def test_the_off_set_is_every_rsync_boolean_outside_the_allowlist():
+    """Derived from the model: a boolean added to Task is not silently allowed.
+
+    Reach: the rsync booleans of Task. The names that are not rsync options
+    (notifications, syncoid, enabled) are excluded by prefix.
+    """
+    booleans = {n for n, f in Task.model_fields.items() if f.annotation is bool}
+    structured = {"archive", "recursive", "times", "delete", "preserve_xattrs", "use_sudo"}
+    not_rsync = {n for n in booleans if n.startswith(("notify_", "kuma_", "syncoid_", "enabled"))}
+    assert set(ss.MUST_BE_OFF) == booleans - structured - not_rsync
+
+
 API_ACCEPTS = {
     "dataset_root": {},
     "denver": {"source_snapshot_tz": "America/Denver"},
     "sudo": {"use_sudo": True},
-    "other_options": {"aux_args": "--partial -z --exclude=R --no-relative"},
+    "the_gitea_shape": {"archive": True, "recursive": True, "times": True, "delete": True,
+                        "preserve_xattrs": True, "use_sudo": True, "bwlimit_kbps": 5000},
+    "not_archive": {"archive": False, "recursive": True, "times": False},
+    "info_tokens": {"aux_args": "--info=progress2 --info=stats2"},
 }
 
 
@@ -753,82 +853,27 @@ def test_api_accepts_a_dataset_root(api_roots, name):
     assert (on.source_snapshot_prefix, on.source_snapshot_max_age_hours) == ("auto-", 26)
 
 
-# ---- save-time catalogue check (POST and PATCH): the source is asked, nothing is guessed
-
-
-def _task_count(engine):
-    with Session(engine) as s:
-        return len(s.exec(select(Task)).all())
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", [DATASET + "sub/", DATASET + "sub/deeper/", "/mnt/pool0/nothing/"])
-async def test_post_refuses_a_trailing_slash_path_with_no_snapshot_catalogue(sqlite_engine, remote, api_roots, path):
-    (create_source_tasks(sqlite_engine, count=1))
-    remote.put(f"{path}file.txt", "x")  # a real directory on the source, but no `.zfs/snapshot/` below it
-    before = _task_count(sqlite_engine)
-    with Session(sqlite_engine) as s:
-        with pytest.raises(HTTPException) as refused:
-            await create_task(TaskIn(**payload(remote_path=path, **ON)), s)
-    assert refused.value.status_code == 422 and refused.value.detail.startswith("source snapshot: ")
-    assert _task_count(sqlite_engine) == before  # nothing persisted
-    assert len(listings(remote)) == 1 and transfers(remote) == []
-
-
-@pytest.mark.asyncio
-async def test_patch_refuses_the_same_and_changes_nothing(sqlite_engine, remote, api_roots):
-    task_id = configure(sqlite_engine, remote_path=DATASET + "sub/")  # setting off
-    remote.put(f"{DATASET}sub/file.txt", "x")
-    with Session(sqlite_engine) as s:
-        t = s.get(Task, task_id)
-        before = (t.source_snapshot_prefix, t.source_snapshot_max_age_hours, t.remote_path)
-        body = TaskIn(**payload(source_id=t.source_id, local_path=t.local_path, remote_path=DATASET + "sub/", **ON))
-        with pytest.raises(HTTPException) as refused:
-            await update_task(task_id, body, s)
-    assert refused.value.status_code == 422
-    with Session(sqlite_engine) as s:
-        t = s.get(Task, task_id)
-        assert (t.source_snapshot_prefix, t.source_snapshot_max_age_hours, t.remote_path) == before
-
-
-@pytest.mark.asyncio
-async def test_save_accepts_a_dataset_root_whose_catalogue_lists(sqlite_engine, remote, api_roots):
-    (create_source_tasks(sqlite_engine, count=1))
-    remote.snapshot(stamp("auto-", NOW), {"a": "a"})
-    with Session(sqlite_engine) as s:
-        await _verify_snapshot_source(s, TaskIn(**payload(**ON)))
-    assert len(listings(remote)) == 1
-
-
-@pytest.mark.asyncio
-async def test_save_with_the_setting_off_never_contacts_the_source(sqlite_engine, remote, api_roots):
-    (create_source_tasks(sqlite_engine, count=1))
-    with Session(sqlite_engine) as s:
-        await _verify_snapshot_source(s, TaskIn(**payload(remote_path=DATASET + "sub/")))
-    assert remote.calls() == []
-
-
-@pytest.mark.asyncio
-async def test_an_edit_that_leaves_the_source_fields_alone_does_not_list_again(sqlite_engine, remote, api_roots):
-    task_id = configure(sqlite_engine, **SNAP)
-    with Session(sqlite_engine) as s:
-        t = s.get(Task, task_id)
-        same = TaskIn(**payload(source_id=t.source_id, remote_path=DATASET, source_snapshot_prefix="auto-",
-                                source_snapshot_max_age_hours=30, name="renamed"))
-        await _verify_snapshot_source(s, same, current=t)
-    assert remote.calls() == []
+# ---- stored-row and API checks share one function (below)
 
 
 def test_api_defaults_off_and_leaves_existing_options_alone(api_roots):
-    off = TaskIn(**payload(remote_path="/mnt/pool0/gitea/sub", aux_args="-R --rsync-path=x -L"))
+    off = TaskIn(**payload(remote_path="/mnt/pool0/gitea/sub", aux_args="-R --rsync-path=x -L --version",
+                           exclude_patterns="/x"))
     assert (off.source_snapshot_prefix, off.source_snapshot_max_age_hours, off.source_snapshot_tz) == ("", None, "UTC")
+    assert off.compress and off.delay_updates  # the legacy defaults stand
 
 
 def test_the_api_check_and_the_run_check_are_one_function():
     # The run re-checks a STORED task with the very function the API uses.
-    for remote_path, aux in [("/a/", "-R"), ("/a", ""), ("/a/./b/", ""), ("/a/", "--rsync-path=x"), ("/a/", "-L")]:
-        assert ss.config_problem(remote_path, aux)
-    assert ss.config_problem("/a/", "--partial") is None
+    def task(**over):
+        return Task(**{"name": "t", "source_id": 1, "remote_path": "/a/", "local_path": "/l",
+                       "cron": "* * * * *", **OFF, **over})
+
+    assert ss.config_problem(task()) is None
+    assert ss.config_problem(task(aux_args="--info=stats2")) is None
+    for over in [dict(aux_args="--version"), dict(remote_path="/a"), dict(remote_path="/a/./b/"),
+                 dict(exclude_patterns="x"), dict(compress=True)]:
+        assert ss.config_problem(task(**over)), over
 
 
 # ------------------------------------------------------------ real rsync (local)
@@ -858,39 +903,3 @@ def test_a_missing_source_directory_deletes_nothing_at_the_destination(tmp_path)
         "previous.txt": "keep me",
         "sub/deeper.txt": "keep me too",
     }
-
-
-@pytest.mark.skipif(REAL_RSYNC is None, reason="needs a local rsync")
-def test_excludes_anchor_the_same_below_a_snapshot_as_below_the_live_tree(sqlite_engine, tmp_path):
-    """Same argv, only the source differs: the transfer root is the dataset root either way."""
-    live = tmp_path / "dataset"
-    snap = live / ".zfs" / "snapshot" / "auto-2026-12-22_00-00"
-    for base, tag in [(live, "live"), (snap, "snap")]:
-        for rel in ["skip.txt", "keep.txt", "sub/skip.txt", "sub/keep.txt"]:
-            (base / rel).parent.mkdir(parents=True, exist_ok=True)
-            (base / rel).write_text(tag)
-    task = Task(
-        name="t", source_id=1, remote_path=f"{live}/", local_path=str(tmp_path / "d"), cron="* * * * *",
-        archive=True, compress=False, delay_updates=False, quiet=True,
-        # `/.zfs` is hidden by ZFS itself; on this plain directory the test must hide it.
-        exclude_patterns="/.zfs\n/skip.txt\n",
-        source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26,
-    )
-    src = Source(id=1, name="s", user="u", host="h.example", ssh_key_path="/k")
-    results = {}
-    for tag, source_path in [("live", f"{live}/"), ("snap", ss.snapshot_source(f"{live}/", snap.name))]:
-        dest = tmp_path / f"out-{tag}"
-        dest.mkdir()
-        with fs.open_destination(str(dest), create=False) as pinned:
-            argv = runner.build_rsync_args(task, src, destination=pinned, remote_path=None if tag == "live" else
-                                           ss.snapshot_source(task.remote_path, snap.name))
-        # run it locally: drop `-e <ssh>`, point the remote spec and the fd path at local directories
-        i = argv.index("-e")
-        local = argv[:i] + argv[i + 2:-2] + [source_path, f"{dest}/"]
-        assert argv[-2] == f"u@h.example:{source_path}"  # the real builder chose this source
-        done = run_rsync(local[1:])
-        assert done.returncode == 0, done.stderr
-        results[tag] = {p.relative_to(dest).as_posix(): p.read_text() for p in dest.rglob("*") if p.is_file()}
-    # root-anchored /skip.txt is excluded, sub/skip.txt is not: identical shape in both
-    assert set(results["live"]) == set(results["snap"]) == {"keep.txt", "sub/skip.txt", "sub/keep.txt"}
-    assert set(results["live"].values()) == {"live"} and set(results["snap"].values()) == {"snap"}

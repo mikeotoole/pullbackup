@@ -77,6 +77,7 @@ describe("source snapshot setting", () => {
     expect(field(host, "source snapshot max age hours").value).toBe("26");
     expect(host.querySelector('[data-testid="source-snapshot-hint"]').textContent).toContain("never falls back to the live folder");
     expect(host.querySelector('[data-testid="source-snapshot-hint"]').textContent).toContain("dataset root");
+    expect(host.querySelector('[data-testid="source-snapshot-hint"]').textContent).toContain("--info=");
     expect(field(host, "source snapshot time zone").value).toBe("UTC");
   });
 

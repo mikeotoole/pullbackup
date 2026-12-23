@@ -192,27 +192,32 @@ def _aware(value):
     return due.aware(value)
 
 
-def project(*, data_max_age: Optional[timedelta] = None, **inputs) -> Freshness:
-    """The projection, with the data-age limit of a source-snapshot task applied.
+def project(
+    *,
+    data_max_age: Optional[timedelta] = None,
+    snapshot_at: Optional[datetime] = None,
+    **inputs,
+) -> Freshness:
+    """The projection, with the ONE data-freshness rule of a source-snapshot task.
 
-    EXPIRY IS AUTHORITATIVE: when the last success's snapshot (`data_at`) is
-    older than `data_max_age`, a task that would be fresh OR delayed is stale
-    (no UP), whatever is outstanding or still inside its grace: the next
-    occurrence's grace cannot make expired data any less expired. The owed
-    occurrence, deadline and audit fields of the underlying projection are kept;
-    an already stale result keeps its own (more specific) reason.
+    `data_max_age` is not None only when the task's source-snapshot setting is
+    on; `snapshot_at` is the snapshot time of its latest successful snapshot run.
+    Applied LAST, over every state except a disabled task: with the setting on, a
+    task with no such run, or whose snapshot is older than the maximum age, is
+    stale (no UP), whatever the schedule says (outstanding, in grace, after a
+    schedule change). A state that is already stale keeps its own reason. The
+    owed occurrence, deadline and audit fields of the schedule projection stay.
     """
     result = _project(**inputs)
-    success: Optional[SuccessInfo] = inputs.get("last_success")
-    if (
-        data_max_age is not None
-        and success is not None
-        and success.data_at is not None
-        and result.state in (FRESH, DELAYED)
-        and _aware(inputs["now"]) - _aware(success.data_at) > data_max_age  # type: ignore[operator]
-    ):
-        return replace(result, state=STALE, reason="snapshot_too_old", kuma_status=KUMA_STATUS[STALE])
-    return result
+    if data_max_age is None or result.state in (DISABLED, STALE):
+        return result
+    if snapshot_at is None:
+        reason = "no_snapshot_success"
+    elif _aware(inputs["now"]) - _aware(snapshot_at) > data_max_age:
+        reason = "snapshot_too_old"
+    else:
+        return result
+    return replace(result, state=STALE, reason=reason, kuma_status=KUMA_STATUS[STALE])
 
 
 def _project(
@@ -238,8 +243,8 @@ def _project(
     Two separate things for a task that backs up from a source snapshot
     (`last_success.data_at`). SCHEDULE DEBT is as for any success: the run pays
     its occurrence by its own `started_at`, even when the snapshot is older than
-    that occurrence. DATA TIME is the snapshot's: it is what `last_success_at`
-    reports; `project` (above) applies the data-age limit on top of this.
+    that occurrence (intended). `last_success_at` reports the snapshot time as
+    history; `project` (above) applies the data-freshness rule on top of this.
     """
     now = _aware(now)
     identity = {}
@@ -374,6 +379,14 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
     ).first()
     row = session.get(TaskDue, task.id)
     blocked = capacity.circuit_for(session, task)
+    snapshot_on = source_snapshot.enabled(task)
+    snapshot_run = None
+    if snapshot_on:
+        snapshot_run = session.exec(
+            select(Run)
+            .where(Run.task_id == task.id, Run.state == RunState.success, Run.source_snapshot_at.is_not(None))
+            .order_by(Run.finished_at.desc())
+        ).first()
     return project(
         cron=task.cron,
         enabled=task.enabled,
@@ -390,9 +403,6 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         attempts=0 if row is None else (row.attempts or 0),
         wait_reason="" if row is None else (row.wait_reason or ""),
         capacity_cause=None if blocked is None else blocked.limiting_dataset,
-        data_max_age=(
-            timedelta(hours=task.source_snapshot_max_age_hours)
-            if source_snapshot.enabled(task) and task.source_snapshot_max_age_hours
-            else None
-        ),
+        data_max_age=timedelta(hours=task.source_snapshot_max_age_hours or 0) if snapshot_on else None,
+        snapshot_at=None if snapshot_run is None else _aware(snapshot_run.source_snapshot_at),
     )

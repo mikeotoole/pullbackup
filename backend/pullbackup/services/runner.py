@@ -1000,19 +1000,21 @@ async def _communicate_bounded(
         raise RunTimeout("prune") from None
 
 
-async def list_snapshot_catalogue(
+async def _select_source_snapshot(
     task: Task, source: Source, deadline: Optional[float]
-) -> list:
-    """The entries of `<remote_path>.zfs/snapshot/`, or `SnapshotError`.
+) -> tuple[str, datetime]:
+    """The newest matching source snapshot `(name, time UTC)`, or `SnapshotError`.
 
-    ONE listing for the run and for the save-time check of the API. It uses the
-    transfer's SSH identity and remote rsync command (`_remote_rsync_args`, from
-    `use_sudo` alone): no new remote privilege. Any failure is an error.
+    Lists `<remote_path>.zfs/snapshot/` with the transfer's SSH identity and
+    remote rsync command (`_remote_rsync_args`, from `use_sudo` alone): no new
+    remote privilege. Fails closed: any problem raises, nothing searches
+    elsewhere or falls back to the live folder.
     """
     # A stored task that would be refused today fails here, before anything runs.
-    problem = source_snapshot.config_problem(task.remote_path, task.aux_args or "")
+    problem = source_snapshot.config_problem(task)
     if problem:
         raise source_snapshot.SnapshotError(problem)
+    tz = source_snapshot.zone(task.source_snapshot_tz)
     argv = [
         "rsync",
         "--list-only",
@@ -1037,18 +1039,7 @@ async def list_snapshot_catalogue(
         raise source_snapshot.SnapshotError(
             f"could not list source snapshots (rsync exit {proc.returncode})"
         )
-    return source_snapshot.parse_listing((out or b"").decode(errors="replace"))
-
-
-async def _select_source_snapshot(
-    task: Task, source: Source, deadline: Optional[float]
-) -> tuple[str, datetime]:
-    """The newest matching source snapshot `(name, time UTC)`, or `SnapshotError`.
-
-    Fails closed: nothing searches elsewhere or falls back to the live folder.
-    """
-    tz = source_snapshot.zone(task.source_snapshot_tz)
-    entries = await list_snapshot_catalogue(task, source, deadline)
+    entries = source_snapshot.parse_listing((out or b"").decode(errors="replace"))
     return source_snapshot.choose(
         entries,
         task.source_snapshot_prefix,

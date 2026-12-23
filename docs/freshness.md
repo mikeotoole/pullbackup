@@ -139,10 +139,12 @@ identify the newest successful run, whatever the state.
 A task that backs up from a source ZFS snapshot (`docs/source-snapshots.md`)
 differs in two ways. Its success pays the occurrence it ran for, as any success
 does, even when the snapshot is older than that occurrence. But `last_success_at`
-is the snapshot's time (`last_success_is_snapshot` is true), and the task is
-`fresh` only while that time is no more than `source_snapshot_max_age_hours`
-old; after that it is `stale` with reason `snapshot_too_old`, and Kuma is not
-told UP.
+is the snapshot's time (`last_success_is_snapshot` is true), and one rule is
+applied last, over every state except `disabled`: with the setting on, the task
+is `stale` (reason `no_snapshot_success`, or `snapshot_too_old`) when its latest
+successful snapshot run does not exist or is older than
+`source_snapshot_max_age_hours`, and Kuma is not told UP, whatever the schedule
+state.
 
 ## What Kuma DOWN means
 
