@@ -814,7 +814,7 @@ API_REJECTS = {
     },
     "exclude_patterns": {**ON, "exclude_patterns": "/skip.txt"},
     "exclude_patterns_second_line": {**ON, "exclude_patterns": "\n  \n/skip.txt\n"},
-    **{f"{name}_on": {**ON, name: True} for name in ss.MUST_BE_OFF},
+    **{f"{name}_on": {**ON, name: True} for name in ("compress", "quiet", "preserve_permissions", "delay_updates")},
 }
 
 
