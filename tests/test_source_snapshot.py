@@ -1120,16 +1120,19 @@ def test_dot_and_dotdot_segments_are_refused(api_roots, path):
         TaskIn(**payload(**{**ON, "remote_path": path}))
 
 
-@pytest.mark.asyncio
-async def test_a_wildcard_path_is_refused_at_the_api_and_before_launch_with_the_destination_unchanged(
-    save_env, sqlite_engine, remote
-):
-    tasks_api, network = save_env
+def test_a_wildcard_path_is_refused_at_the_api_with_nothing_launched(save_env):
+    _, network = save_env
     body = dict(name="w", source_id=1, remote_path="/mnt/pool0/store[1]/",
                 local_path=str(runner.settings.data_dir / "x"), cron="0 3 * * *", **ON)
     with pytest.raises(ValidationError):
         TaskIn(**body)
     assert network == []  # nothing was listed or launched while saving
+
+
+@pytest.mark.asyncio
+async def test_a_stored_wildcard_path_is_refused_before_launch_with_the_destination_unchanged(
+    sqlite_engine, remote
+):
     remote.snapshot(stamp("auto-", NOW - timedelta(hours=1)), {"a": "a"}, base="/mnt/pool0/store1/")
     sentinel(remote)
     run = await execute(sqlite_engine, configure(sqlite_engine, remote_path="/mnt/pool0/store[1]/", **SNAP))
