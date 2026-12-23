@@ -96,8 +96,9 @@ data as of it.
 One rule, applied last, over every state except a disabled task. With the
 setting on, the task's data time is the snapshot time of its latest successful
 snapshot run, but only while the latest successful run of any kind is a snapshot
-run; a later successful live-folder run supplies its own finish time instead (and,
-as the next sections say, does not make the task fresh). If there is no such run (including just after turning the setting
+run; a later successful live-folder run supplies its own finish time instead. That live success does not supply
+snapshot coverage and cannot rescue missing or expired snapshot coverage, but it
+can pay the schedule occurrence it belongs to. If there is no such run (including just after turning the setting
 on), or that snapshot is older than the maximum age, the task is `stale` and
 Uptime Kuma gets no UP, whatever the schedule says: a run that is queued,
 running, retrying or inside its grace, or a schedule that was just changed, does
@@ -113,14 +114,16 @@ separate reads:
 
 - The run list (the history endpoint, which returns only the most recent runs, 50
   by default) can show a newer run than the one the task's data time comes from:
-  a run still pending or running, or a failed or cancelled run.
+  a newer live-folder run that is still pending or running, or that failed or
+  was cancelled.
 - The reported last-success time (API, task list, Kuma message) comes from the
   newest successful run of any kind. If that run recorded a snapshot, the time is
   the snapshot's; if it is a live-folder run with no snapshot, it is that run's
   finish time.
 - The freshness gate looks separately at the newest successful run that recorded a
-  snapshot. A newer successful live-folder run does not replace it, and does not
-  make the task fresh.
+  snapshot. A newer successful live-folder run does not replace it and does not
+  supply or rescue snapshot coverage; it can still pay the schedule occurrence,
+  so with a recent enough snapshot the task can be fresh.
 
 Separately, a successful run pays the schedule occurrence it belongs to, as any
 success does. It does so even when its snapshot is older than that occurrence:
