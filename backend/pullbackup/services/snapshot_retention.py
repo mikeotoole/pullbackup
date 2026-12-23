@@ -204,8 +204,26 @@ async def resume_tokens(root: str, recursive: bool, deadline) -> dict:
     return {name: value.strip() for name, value in _rows(out, 2)}
 
 
-async def list_source_guids(task, source, deadline) -> Optional[dict]:
-    """{source dataset: {guid}} read-only over ssh, or None when unavailable.
+REASON_TAIL = 500
+
+
+def _bounded_reason(text) -> str:
+    """The last REASON_TAIL characters of `text`, stripped."""
+    return str(text).strip()[-REASON_TAIL:]
+
+
+def _unavailable(task, what: str, reason: str, rc=None):
+    reason = _bounded_reason(reason)
+    log.warning("source snapshot listing unavailable for task %s: %s%s: %s",
+                getattr(task, "id", None), what, "" if rc is None else f" (exit {rc})", reason)
+    return None, reason
+
+
+async def list_source_guids(task, source, deadline) -> tuple:
+    """(guids, error): guids is {source dataset: {guid}} read-only over ssh, or
+    None when unavailable, in which case `error` is a bounded reason (last
+    REASON_TAIL characters) and a warning was logged. `error` is None when the
+    listing is available.
 
     None (any failure) means "no source protection", never "delete".
     """
@@ -231,28 +249,31 @@ async def list_source_guids(task, source, deadline) -> Optional[dict]:
         listing_deadline = bound if deadline is None else min(deadline, bound)
         rc, out = await run_command(argv, listing_deadline)
         if rc != 0:
-            return None
+            return _unavailable(task, "ssh zfs list failed", out, rc)
         guids: dict = {}
-        for name, guid in _rows(out, 2):
+        try:
+            rows = _rows(out, 2)
+        except ValueError as e:
+            return _unavailable(task, "unparseable output", f"{e}: {_bounded_reason(out)}")
+        for name, guid in rows:
             dataset, _, _ = name.partition("@")
             guids.setdefault(dataset, set()).add(guid)
-        return guids
-    except runner.RunTimeout:
+        return guids, None
+    except runner.RunTimeout as e:
         # Only the listing's own bound is "unavailable"; the run's deadline
         # expiring is still the run's timeout.
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
             raise
-        log.warning("source snapshot listing timed out for task %s", getattr(task, "id", None))
-        return None
+        return _unavailable(task, "listing timed out", f"{type(e).__name__}: {e}")
     except asyncio.CancelledError:
         raise
-    except Exception:  # noqa: BLE001 - every failure is "unavailable"
-        log.warning("source snapshot listing unavailable for task %s", getattr(task, "id", None))
-        return None
+    except Exception as e:  # noqa: BLE001 - every failure is "unavailable"
+        return _unavailable(task, "listing error", f"{type(e).__name__}: {e}")
 
 
 async def plan_task(task, source, deadline: Optional[float] = None) -> dict:
-    """Fresh listing -> {"datasets": [DatasetPlan], "source_listing": bool}. Destroys nothing."""
+    """Fresh listing -> {"datasets": [DatasetPlan], "source_listing": bool,
+    "source_listing_error": bounded reason or None}. Destroys nothing."""
     from . import runner
 
     root = runner.validate_zfs_destination(task.local_path)
@@ -260,7 +281,7 @@ async def plan_task(task, source, deadline: Optional[float] = None) -> dict:
     recursive = bool(task.syncoid_recursive)
     snaps = await list_destination(root, recursive, deadline)
     tokens = await resume_tokens(root, recursive, deadline)
-    source_guids = await list_source_guids(task, source, deadline)
+    source_guids, source_listing_error = await list_source_guids(task, source, deadline)
     tz = settings.tzinfo
     plans = []
     for dataset in sorted(snaps):
@@ -275,7 +296,8 @@ async def plan_task(task, source, deadline: Optional[float] = None) -> dict:
         plan.kept, plan.candidates = select(
             snaps[dataset], daily=task.keep_daily, weekly=task.keep_weekly,
             monthly=task.keep_monthly, tz=tz, source_guids=guids)
-    return {"datasets": plans, "source_listing": source_guids is not None}
+    return {"datasets": plans, "source_listing": source_guids is not None,
+            "source_listing_error": source_listing_error}
 
 
 def destroy_argvs(dataset: str, names: list) -> list:
@@ -293,8 +315,9 @@ async def apply_task(task, source, emit: Callable[[str], None], deadline: Option
     """Plan from a fresh listing and destroy the candidates. The caller holds the
     task's destination lock. Every destroyed name goes through `emit` (the run log)."""
     result = await plan_task(task, source, deadline)
+    why = f": {result['source_listing_error']}" if result["source_listing_error"] else ""
     emit(f"\n# retention ({trigger}): source listing "
-         f"{'available' if result['source_listing'] else 'unavailable (source never causes deletion)'}\n")
+         f"{'available' if result['source_listing'] else 'unavailable (source never causes deletion)'}{why}\n")
     for plan in result["datasets"]:
         if plan.skipped:
             emit(f"# retention: {plan.dataset} skipped: {plan.skipped}\n")

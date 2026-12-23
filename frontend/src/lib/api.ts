@@ -264,6 +264,7 @@ async function postLogin(username: string, password: string): Promise<void> {
 
 export interface RetentionPreview {
   source_listing: boolean;
+  source_listing_error?: string | null;
   datasets: {
     dataset: string;
     skipped: string | null;

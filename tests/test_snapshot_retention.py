@@ -1010,3 +1010,91 @@ async def test_a_disabled_task_shows_no_stale_low_space_advisory(sqlite_engine, 
         s.add(t)
         s.commit()
     assert capacity.LOW_SPACE_CODE not in codes()
+
+
+# ---------------------------------------------------------------------------
+# Why the source listing is unavailable (source_listing_error)
+# ---------------------------------------------------------------------------
+
+LONG = "HEAD-" + "x" * 900 + "-TAIL"
+
+
+def _ssh_answers(fake, monkeypatch, answer):
+    """Route only the ssh call to `answer(argv, deadline)`; zfs stays on the fake."""
+    async def run(argv, deadline):
+        if argv[0] == "ssh":
+            return await answer(argv, deadline)
+        return await fake(argv, deadline)
+    monkeypatch.setattr(sr, "run_command", run)
+
+
+async def _exit_255(argv, deadline):
+    return 255, "ssh: " + LONG
+
+
+async def _unparseable(argv, deadline):
+    return 0, "pool0/docker/eel@a\n" + LONG + "\n"
+
+
+async def _timeout(argv, deadline):
+    raise runner.RunTimeout(LONG)
+
+
+UNAVAILABLE = {"exit": _exit_255, "unparseable": _unparseable, "timeout": _timeout}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", sorted(UNAVAILABLE))
+async def test_unavailable_listing_logs_task_id_and_a_bounded_reason(fake, monkeypatch, caplog, kind):
+    mixed_names(fake)
+    _ssh_answers(fake, monkeypatch, UNAVAILABLE[kind])
+    task = mk_task()
+    task.id = 4242
+    with caplog.at_level("WARNING"):
+        result = await sr.plan_task(task, SOURCE, None)
+    assert result["source_listing"] is False
+    reason = result["source_listing_error"]
+    assert reason and len(reason) <= sr.REASON_TAIL
+    assert "-TAIL" in reason and "HEAD-" not in reason, "the TAIL of the text is kept"
+    (rec,) = [r for r in caplog.records if r.levelname == "WARNING" and "4242" in r.getMessage()]
+    assert reason in rec.getMessage()
+    if kind == "exit":
+        assert "255" in rec.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_available_listing_has_no_error_and_is_not_logged(fake, caplog):
+    mixed_names(fake)
+    fake.src[REMOTE] = []
+    with caplog.at_level("WARNING"):
+        result = await sr.plan_task(mk_task(), SOURCE, None)
+    assert result["source_listing"] is True and result["source_listing_error"] is None
+    assert not [r for r in caplog.records if "source snapshot listing" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_run_log_retention_line_carries_the_reason(fake):
+    mixed_names(fake)
+    fake.src_fail = True
+    out, emit = emitter()
+    await sr.apply_task(mk_task(), SOURCE, emit, None, "after_transfer")
+    assert any("unavailable" in line and "connect to host failed" in line for line in out)
+
+
+def test_preview_endpoint_reports_the_reason(sqlite_engine, tmp_path, fake, monkeypatch):
+    client, auth = client_and_auth()
+    task = make_syncoid_task(sqlite_engine, tmp_path)
+    for i in range(3):
+        fake.add(ROOT, f"s{i}", epoch(2026, 12, 18) - i * 86400)
+    _ssh_answers(fake, monkeypatch, _exit_255)
+    r = client.post(f"/api/tasks/{task.id}/retention/preview",
+                    json={"keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0}, auth=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["source_listing"] is False
+    assert body["source_listing_error"].endswith("-TAIL") and len(body["source_listing_error"]) <= sr.REASON_TAIL
+    fake.src[REMOTE] = []
+    monkeypatch.setattr(sr, "run_command", fake)
+    ok = client.post(f"/api/tasks/{task.id}/retention/preview",
+                     json={"keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0}, auth=auth).json()
+    assert ok["source_listing"] is True and ok["source_listing_error"] is None

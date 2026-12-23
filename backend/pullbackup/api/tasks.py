@@ -549,6 +549,7 @@ async def retention_preview(
         raise HTTPException(502, "could not list destination snapshots")
     return {
         "source_listing": result["source_listing"],
+        "source_listing_error": result["source_listing_error"],
         "datasets": [p.as_dict() for p in result["datasets"]],
     }
 
