@@ -12,6 +12,7 @@ from ..config import settings
 from ..db import get_session
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
 from ..services import cadence, dispatcher, due, freshness, fs, kuma, kuma_sync, scheduler
+from ..services import source_snapshot
 from ..services import advisories as advisories_svc
 from ..services import monitoring as monitoring_svc
 from ..services import queue_blocker as queue_blocker_svc
@@ -68,6 +69,11 @@ class TaskFields(BaseModel):
     bwlimit_kbps: Optional[int] = None
     exclude_patterns: str = ""
     aux_args: str = ""
+    # Opt-in source ZFS snapshot (services/source_snapshot.py); "" = off.
+    source_snapshot_prefix: str = ""
+    source_snapshot_max_age_hours: Optional[int] = Field(default=None, ge=1, le=24 * 365)
+    # IANA zone the snapshot NAMES are written in (they carry no zone).
+    source_snapshot_tz: str = source_snapshot.DEFAULT_ZONE
     notify_matrix: bool = False
     notify_matrix_on_success: bool = False
     kuma_enabled: bool = False
@@ -76,8 +82,29 @@ class TaskFields(BaseModel):
 class TaskIn(TaskFields):
     """Write model: everything accepted from a client passes the boundary checks."""
 
+    def _validate_source_snapshot(self) -> None:
+        prefix, age = self.source_snapshot_prefix, self.source_snapshot_max_age_hours
+        try:
+            source_snapshot.zone(self.source_snapshot_tz)
+        except source_snapshot.SnapshotError as error:
+            raise ValueError(str(error)) from error
+        if not prefix:
+            if age is not None:
+                raise ValueError("source_snapshot_max_age_hours requires source_snapshot_prefix")
+            return
+        if self.task_type == "syncoid":
+            raise ValueError("source snapshots apply to rsync tasks only")
+        if not source_snapshot.PREFIX_PATTERN.fullmatch(prefix):
+            raise ValueError("source_snapshot_prefix must be 1-64 of A-Z a-z 0-9 _ . : -")
+        if age is None:
+            raise ValueError("source_snapshot_max_age_hours is required with a source snapshot prefix")
+        problem = source_snapshot.config_problem(self.remote_path, self.aux_args)
+        if problem:
+            raise ValueError(problem)
+
     @model_validator(mode="after")
     def validate_destination(self):
+        self._validate_source_snapshot()
         if self.task_type == "syncoid":
             validate_zfs_source(self.remote_path)
             validate_zfs_destination(self.local_path)
@@ -154,6 +181,9 @@ class TaskOut(TaskFields):
     due_error: Optional[str] = None
     due_coverage: Optional[str] = None
     last_success_at: Optional[datetime] = None
+    # True when `last_success_at` is a source snapshot's time ("data as of"),
+    # not the time the run finished.
+    last_success_is_snapshot: bool = False
     # Open receive-capacity circuit blocking this task (services/capacity.py).
     capacity: Optional["CapacityOut"] = None
     # The ONE successful-backup freshness projection (services/freshness.py),
@@ -244,6 +274,7 @@ class FreshnessOut(BaseModel):
     last_success_run_id: Optional[int] = None
     last_success_started_at: Optional[datetime] = None
     last_success_at: Optional[datetime] = None
+    last_success_is_snapshot: bool = False
     base_deadline_at: Optional[datetime] = None
     queue_allowance_seconds: int = 0
     within_queue_budget: bool = False
@@ -268,7 +299,11 @@ TaskOut.model_rebuild()
 def _due_fields(session: Session, t: Task) -> dict:
     row = session.get(TaskDue, t.id)
     f = freshness.project_task(session, t)
-    out: dict = {"last_success_at": f.last_success_at, "freshness": FreshnessOut(**f.as_dict())}
+    out: dict = {
+        "last_success_at": f.last_success_at,
+        "last_success_is_snapshot": f.last_success_is_snapshot,
+        "freshness": FreshnessOut(**f.as_dict()),
+    }
     out["advisories"] = [AdvisoryOut(**a.as_dict()) for a in advisories_svc.lint_task(session, t)]
     out["monitoring"] = MonitoringOut(**monitoring_svc.project(t))
     blocker = queue_blocker_svc.describe(session, t)

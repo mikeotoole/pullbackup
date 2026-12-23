@@ -39,6 +39,9 @@ def _ensure_columns() -> None:
             ("keep_monthly", "INTEGER"),
             ("schedule_baseline_at", "DATETIME"),
             ("schedule_epoch_at", "DATETIME"),
+            ("source_snapshot_prefix", "VARCHAR NOT NULL DEFAULT ''"),
+            ("source_snapshot_max_age_hours", "INTEGER"),
+            ("source_snapshot_tz", "VARCHAR NOT NULL DEFAULT 'UTC'"),
         ],
         "taskdue": [
             # Scheduling order for same-source fairness; existing rows start in
@@ -53,6 +56,8 @@ def _ensure_columns() -> None:
             ("omitted_count", "INTEGER"),
             ("prior_success_run_id", "INTEGER"),
             ("diagnostic", "VARCHAR NOT NULL DEFAULT ''"),
+            ("source_snapshot", "VARCHAR NOT NULL DEFAULT ''"),
+            ("source_snapshot_at", "DATETIME"),
         ],
     }
     with engine.connect() as conn:

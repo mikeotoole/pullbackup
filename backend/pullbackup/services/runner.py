@@ -17,7 +17,7 @@ from sqlmodel import Session, select
 from ..config import settings
 from ..db import engine
 from ..models import Run, RunState, Source, Task, TaskDue, utcnow
-from . import due, fs, log_capture, run_diagnostics, snapshot_retention
+from . import due, fs, log_capture, run_diagnostics, snapshot_retention, source_snapshot
 
 FORBIDDEN_SYNCOID_FLAG = "--delete-target-snapshots"
 
@@ -376,12 +376,42 @@ async def _destination_exclusion(run_id: int, key: tuple[str, ...]):
 
 
 
-def build_rsync_args(task: Task, source: Source, *, destination: fs.PinnedDestination) -> list[str]:
+def _ssh_command(source: Source) -> str:
+    return (
+        f"ssh -i {source.ssh_key_path} -p {source.port} "
+        "-o StrictHostKeyChecking=accept-new "
+        "-o BatchMode=yes "
+        "-o ServerAliveInterval=30"
+    )
+
+
+def _remote_rsync_args(task: Task) -> list[str]:
+    """The remote rsync command, derived from `use_sudo` alone.
+
+    ONE definition shared by the transfer (`build_rsync_args`) and the source
+    snapshot listing, so the two cannot run different remote programs. The
+    value is a single argv element: the space inside it is fine since we exec
+    directly (no shell). Requires the remote user to have NOPASSWD sudo for
+    /usr/bin/rsync.
+    """
+    return ["--rsync-path=sudo /usr/bin/rsync"] if task.use_sudo else []
+
+
+def build_rsync_args(
+    task: Task,
+    source: Source,
+    *,
+    destination: fs.PinnedDestination,
+    remote_path: Optional[str] = None,
+) -> list[str]:
     # `destination` is an OPEN DESCRIPTOR for the already-validated directory, not a
     # pathname. rsync is pointed at /proc/self/fd/N, which the kernel resolves to that
     # exact inode, so a symlink swap landing after validation cannot redirect the
     # transfer. `destination` is keyword-only and required: there is no pathname
     # fallback for a caller to reach for.
+    #
+    # `remote_path` overrides `task.remote_path` ONLY for a source-snapshot run
+    # (services/source_snapshot.py), which passes the chosen snapshot's path.
     args = ["rsync"]
     if task.archive:
         args.append("-a")
@@ -410,23 +440,13 @@ def build_rsync_args(task: Task, source: Source, *, destination: fs.PinnedDestin
         line = line.strip()
         if line:
             args.append(f"--exclude={line}")
-    if task.use_sudo:
-        # run the remote rsync as root (reads root/other-owned files). Single argv element — the
-        # space inside the value is fine since we exec directly (no shell). Requires the remote user
-        # to have NOPASSWD sudo for /usr/bin/rsync.
-        args.append("--rsync-path=sudo /usr/bin/rsync")
+    args.extend(_remote_rsync_args(task))
     if task.aux_args.strip():
         args.extend(task.aux_args.split())
 
-    ssh_cmd = (
-        f"ssh -i {source.ssh_key_path} -p {source.port} "
-        "-o StrictHostKeyChecking=accept-new "
-        "-o BatchMode=yes "
-        "-o ServerAliveInterval=30"
-    )
-    args.extend(["-e", ssh_cmd])
+    args.extend(["-e", _ssh_command(source)])
 
-    remote = f"{source.user}@{source.host}:{task.remote_path}"
+    remote = f"{source.user}@{source.host}:{task.remote_path if remote_path is None else remote_path}"
     args.extend([remote, f"{FD_PATH_PREFIX}/{destination.fileno()}/"])
     return args
 
@@ -501,7 +521,7 @@ def build_command(task: Task, source: Source) -> list[str]:
 
 
 @contextmanager
-def pinned_command(task: Task, source: Source):
+def pinned_command(task: Task, source: Source, *, remote_path: Optional[str] = None):
     """Yield `(args, pass_fds)` with the destination descriptor held open.
 
     The descriptor must outlive `create_subprocess_exec`: rsync resolves
@@ -516,7 +536,7 @@ def pinned_command(task: Task, source: Source):
     # the same root-relative, no-follow traversal as the transfer.
     with fs.open_destination(task.local_path, create=True) as destination:
         yield (
-            build_rsync_args(task, source, destination=destination),
+            build_rsync_args(task, source, destination=destination, remote_path=remote_path),
             (destination.fileno(),),
         )
 
@@ -980,6 +1000,55 @@ async def _communicate_bounded(
         raise RunTimeout("prune") from None
 
 
+async def _select_source_snapshot(
+    task: Task, source: Source, deadline: Optional[float]
+) -> tuple[str, datetime]:
+    """The newest matching source snapshot `(name, time UTC)`, or `SnapshotError`.
+
+    Fails closed. `remote_path` is the dataset root, so its `.zfs/snapshot/` is
+    listed once, with the transfer's SSH identity and remote rsync command
+    (`_remote_rsync_args`, from `use_sudo` alone): no new remote privilege. Any
+    listing failure ends the run; nothing searches elsewhere or falls back to
+    the live folder.
+    """
+    # A stored task that would be refused today fails here, before anything runs.
+    problem = source_snapshot.config_problem(task.remote_path, task.aux_args or "")
+    if problem:
+        raise source_snapshot.SnapshotError(problem)
+    tz = source_snapshot.zone(task.source_snapshot_tz)
+    argv = [
+        "rsync",
+        "--list-only",
+        *_remote_rsync_args(task),
+        "-e",
+        _ssh_command(source),
+        f"{source.user}@{source.host}:{source_snapshot.list_path(task.remote_path)}",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, _err = await _communicate_bounded(proc, deadline)
+    except asyncio.CancelledError:
+        await _shield_process_cleanup(proc)
+        raise
+    if proc.returncode != 0:
+        raise source_snapshot.SnapshotError(
+            f"could not list source snapshots (rsync exit {proc.returncode})"
+        )
+    return source_snapshot.choose(
+        source_snapshot.parse_listing((out or b"").decode(errors="replace")),
+        task.source_snapshot_prefix,
+        tz,
+        utcnow(),
+        task.source_snapshot_max_age_hours or 0,
+    )
+
+
 async def _execute_run(run_id: int) -> int:
     """Execute a run that was already admitted and return its id."""
     with Session(engine) as session:
@@ -1047,14 +1116,38 @@ async def _execute_run(run_id: int) -> int:
         timed_out_after: Optional[int] = None
         capture_failed = False
         fatal_receive: Optional[RunFatalReceive] = None
+        snapshot_error: Optional[str] = None
+        chosen: Optional[tuple[str, datetime]] = None
         try:
+            # Source-snapshot task: choose the snapshot BEFORE the destination is
+            # opened, so a failure here leaves the destination untouched and no
+            # transfer (hence no --delete) ever starts. SnapshotError is handled
+            # below; there is no live-folder fallback.
+            if source_snapshot.enabled(task):
+                chosen = await _select_source_snapshot(task, source, deadline)
+                with Session(engine) as session:
+                    stored = session.get(Run, run_id)
+                    stored.source_snapshot, stored.source_snapshot_at = chosen
+                    session.add(stored)
+                    session.commit()
             # The destination descriptor is opened here and stays open across
             # `create_subprocess_exec`, because rsync dereferences /proc/self/fd/N
             # in its own process. For rsync this also performs the no-follow
             # directory creation that used to be a separate pathname `mkdir`.
-            with pinned_command(task, source) as (args, pass_fds):
+            with pinned_command(
+                task,
+                source,
+                remote_path=None
+                if chosen is None
+                else source_snapshot.snapshot_source(task.remote_path, chosen[0]),
+            ) as (args, pass_fds):
                 with open(log_path, "wb") as logf:
                     logf.write(f"# pullbackup run {run_id} ({task.task_type})\n# args: {' '.join(args)}\n\n".encode())
+                    if chosen is not None:
+                        logf.write(
+                            f"# source snapshot: {chosen[0]} (taken {chosen[1]:%Y-%m-%d %H:%M} UTC); "
+                            f"this run holds data as of that snapshot, not newer\n\n".encode()
+                        )
                     logf.flush()
                     if snapshot_retention.retention_enabled(task) and await _low_destination_space(task):
                         # Recovery BEFORE the transfer: a destination under its
@@ -1105,6 +1198,16 @@ async def _execute_run(run_id: int) -> int:
                 logf.write(
                     f"\n# runner timeout after {timeout}s; subprocess group "
                     f"terminated\n".encode()
+                )
+            exit_code = -1
+        except source_snapshot.SnapshotError as e:
+            # Fail closed: nothing was transferred and the destination was not
+            # opened. The message is the operator's whole explanation.
+            snapshot_error = f"source snapshot: {e}"
+            with open(log_path, "wb") as logf:
+                logf.write(
+                    f"# pullbackup run {run_id} ({task.task_type})\n"
+                    f"# {snapshot_error}\n# no transfer was started\n".encode()
                 )
             exit_code = -1
         except RunFatalReceive as fatal:
@@ -1170,7 +1273,13 @@ async def _execute_run(run_id: int) -> int:
         # transfer whose log classifies as enospc. Classified HERE, before any
         # retention text is appended to the log, and reused below.
         failure_diag = None
-        if exit_code != 0 and cancellation is None and timed_out_after is None and fatal_receive is None:
+        if (
+            exit_code != 0
+            and cancellation is None
+            and timed_out_after is None
+            and fatal_receive is None
+            and snapshot_error is None
+        ):
             try:
                 failure_diag = run_diagnostics.classify(task.task_type, exit_code, log_path)
             except Exception:  # noqa: BLE001
@@ -1273,6 +1382,9 @@ async def _execute_run(run_id: int) -> int:
                 )
                 run.error_message = fatal_diag.message
                 run.diagnostic = fatal_diag.as_json()
+            elif snapshot_error is not None:
+                run.state = RunState.failed
+                run.error_message = snapshot_error
             elif qualification is not None and not verified_complete:
                 run.error_message = qualification.message
                 run.diagnostic = qualification.as_json()

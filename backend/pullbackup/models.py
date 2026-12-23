@@ -78,6 +78,15 @@ class Task(SQLModel, table=True):
     bwlimit_kbps: Optional[int] = None
     exclude_patterns: str = ""  # newline-delimited
     aux_args: str = ""  # raw extra args, space-split
+    # Opt-in (rsync only; "" = off, the default): back up from the newest source
+    # ZFS snapshot named `<prefix>YYYY-MM-DD_HH-MM` instead of the live folder
+    # (remote_path must then be the dataset root, ending in "/"). The name is
+    # read in the IANA zone `source_snapshot_tz`. The run fails if no snapshot
+    # is newer than the maximum age (hours). See services/source_snapshot.py
+    # and docs/source-snapshots.md.
+    source_snapshot_prefix: str = ""
+    source_snapshot_max_age_hours: Optional[int] = None
+    source_snapshot_tz: str = "UTC"
 
     # notifications
     notify_matrix: bool = False
@@ -126,6 +135,11 @@ class Run(SQLModel, table=True):
     # {"tool","cause","exit_code"} for a nonzero exit, "" otherwise. Closed
     # vocabulary; never log text, paths or secrets. Not read by freshness.
     diagnostic: str = ""
+    # The source snapshot this run copied from (services/source_snapshot.py):
+    # its name and time (UTC). "" / NULL for runs of the live folder. Freshness
+    # reports a success from such a run at the snapshot time, never the finish.
+    source_snapshot: str = ""
+    source_snapshot_at: Optional[datetime] = None
 
     task: Optional[Task] = Relationship(back_populates="runs")
 

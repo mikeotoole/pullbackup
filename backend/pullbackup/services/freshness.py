@@ -44,7 +44,7 @@ from typing import Iterable, Optional
 from sqlmodel import Session, select
 
 from ..models import Run, RunState, Task, TaskDue
-from . import cadence, capacity, due
+from . import cadence, capacity, due, source_snapshot
 
 # States of the projection.
 CAPACITY_REASON = capacity.WAIT_REASON  # "destination_capacity"
@@ -97,6 +97,10 @@ class SuccessInfo:
     run_id: int
     started_at: datetime
     finished_at: datetime
+    # Source-snapshot run: the snapshot time, the time its DATA is as of (the
+    # run's `finished_at` is later, and no data newer than the snapshot exists).
+    # None: the run copied the live folder, so `finished_at` is the data time.
+    data_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,9 @@ class Freshness:
     last_success_run_id: Optional[int] = None
     last_success_started_at: Optional[datetime] = None
     last_success_at: Optional[datetime] = None
+    # True when `last_success_at` is a source snapshot's time (the data is as of
+    # then), not the time the run finished.
+    last_success_is_snapshot: bool = False
     # Queue-aware audit fields. base_deadline_at = occurrence + grace (no
     # allowance); deadline_at adds the frozen allowance. within_queue_budget:
     # the base deadline has passed but the frozen allowance still covers now.
@@ -130,6 +137,7 @@ class Freshness:
             "last_success_run_id": self.last_success_run_id,
             "last_success_started_at": self.last_success_started_at,
             "last_success_at": self.last_success_at,
+            "last_success_is_snapshot": self.last_success_is_snapshot,
             "base_deadline_at": self.base_deadline_at,
             "queue_allowance_seconds": self.queue_allowance_seconds,
             "within_queue_budget": self.within_queue_budget,
@@ -200,15 +208,27 @@ def project(
     attempts: int = 0,
     wait_reason: str = "",
     capacity_cause: Optional[str] = None,
+    data_max_age: Optional[timedelta] = None,
 ) -> Freshness:
-    """The projection. Pure: every input is a value the caller read."""
+    """The projection. Pure: every input is a value the caller read.
+
+    Two separate things for a task that backs up from a source snapshot
+    (`last_success.data_at`, with `data_max_age` the task's maximum snapshot
+    age). SCHEDULE DEBT is as for any success: the run pays its occurrence by
+    its own `started_at`, even when the snapshot is older than that occurrence.
+    DATA TIME is the snapshot's: it is what `last_success_at` reports, and the
+    task is fresh only while `now - data_at <= data_max_age`; beyond that it is
+    stale (reason `snapshot_too_old`) and gets no UP.
+    """
     now = _aware(now)
     identity = {}
     if last_success is not None:
+        data_at = last_success.data_at
         identity = dict(
             last_success_run_id=last_success.run_id,
             last_success_started_at=_aware(last_success.started_at),
-            last_success_at=_aware(last_success.finished_at or last_success.started_at),
+            last_success_at=_aware(data_at or last_success.finished_at or last_success.started_at),
+            last_success_is_snapshot=data_at is not None,
         )
     if not enabled:
         return Freshness(DISABLED, "disabled", KUMA_STATUS[DISABLED], **identity)
@@ -226,6 +246,13 @@ def project(
         if started < epoch:
             # Nothing has succeeded under THIS schedule yet (edited/re-enabled).
             return Freshness(NOT_YET_DUE, "schedule_changed", KUMA_STATUS[NOT_YET_DUE], **identity)
+        if (
+            last_success.data_at is not None
+            and data_max_age is not None
+            and now - _aware(last_success.data_at) > data_max_age
+        ):
+            # The run was on time, but the data it holds is too old to call fresh.
+            return Freshness(STALE, "snapshot_too_old", KUMA_STATUS[STALE], occurrence_at=first, **identity)
         return Freshness(FRESH, "covered", KUMA_STATUS[FRESH], occurrence_at=first, **identity)
 
     following = due.next_occurrence(cron, first)
@@ -317,7 +344,12 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         finished = _aware(run.finished_at or run.started_at)
         durations.append((finished - _aware(run.started_at)).total_seconds())
         if index == 0:
-            last_success = SuccessInfo(run.id, _aware(run.started_at), finished)
+            last_success = SuccessInfo(
+                run.id,
+                _aware(run.started_at),
+                finished,
+                None if run.source_snapshot_at is None else _aware(run.source_snapshot_at),
+            )
     active = session.exec(
         select(Run.id).where(Run.task_id == task.id, Run.state.in_([RunState.pending, RunState.running]))
     ).first() is not None
@@ -344,4 +376,9 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         attempts=0 if row is None else (row.attempts or 0),
         wait_reason="" if row is None else (row.wait_reason or ""),
         capacity_cause=None if blocked is None else blocked.limiting_dataset,
+        data_max_age=(
+            timedelta(hours=task.source_snapshot_max_age_hours)
+            if source_snapshot.enabled(task) and task.source_snapshot_max_age_hours
+            else None
+        ),
     )

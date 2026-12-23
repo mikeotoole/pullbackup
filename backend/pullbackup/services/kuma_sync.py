@@ -138,7 +138,9 @@ def message_for(f: freshness.Freshness) -> str:
     """Operator-facing push text. Identity of the last success, no secrets."""
     when = "never" if f.last_success_at is None else f.last_success_at.isoformat()
     run = "-" if f.last_success_run_id is None else f.last_success_run_id
-    text = f"{f.state}: {f.reason}; last success run {run} finished {when}"
+    # A source-snapshot success holds data AS OF the snapshot; never say it finished then.
+    verb = "data as of" if f.last_success_is_snapshot else "finished"
+    text = f"{f.state}: {f.reason}; last success run {run} {verb} {when}"
     return text if not f.cause else f"{text}; cause {f.cause}"
 
 

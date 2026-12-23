@@ -750,6 +750,9 @@ LOCKED_CHANGES = {
     "bwlimit_kbps": 4096,
     "exclude_patterns": "*.tmp",
     "aux_args": "--partial",
+    "source_snapshot_prefix": "auto-",
+    "source_snapshot_max_age_hours": 26,
+    "source_snapshot_tz": "America/Denver",
 }
 
 
@@ -810,6 +813,12 @@ async def test_a_command_shaping_field_is_locked_while_a_run_is_active(
         # together; the assertion below still names task_type.
         changes["remote_path"] = "pool0/docker/eel"
         changes["local_path"] = "cache/docker_remote/eel"
+    if field in ("source_snapshot_prefix", "source_snapshot_max_age_hours"):
+        # The write model accepts the prefix and the age only together, with a
+        # dataset-root path; change them as a unit (the 409 still names `field`).
+        changes.update(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26,
+                       remote_path="/remote/changed/")
+        value = changes[field]
     admission = await runner.admit_run(task.id)
 
     with Session(sqlite_engine) as session:

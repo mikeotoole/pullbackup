@@ -97,7 +97,7 @@ def _recovery_point(session: Session, task: Task, now: datetime) -> dict:
     ).first()
     if run is None:
         return {"state": "none_recorded", "run_id": None, "finished_at": None, "age_seconds": None}
-    finished = due.aware(run.finished_at or run.started_at)
+    finished = due.aware(run.source_snapshot_at or run.finished_at or run.started_at)
     age = int((now - finished).total_seconds())
     return {"state": "known", "run_id": run.id, "finished_at": finished.isoformat(),
             "age_seconds": age if age >= 0 else None}
