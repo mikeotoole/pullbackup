@@ -307,18 +307,22 @@ def delete_overlap_problem(
 
     An rsync task with `delete` on removes everything in its destination that
     the source lacks, including the destinations of OTHER tasks stored beneath
-    it. So refuse when one of the pair is a delete-enabled rsync task and the
-    two destinations are equal or one contains the other (whole-component
-    comparison after canonicalisation, rsync paths and ZFS datasets alike;
-    `backups` vs `backups-2` do not overlap). Disabled other tasks count. A
-    row whose destination cannot be resolved is skipped here: the destination
-    boundary refuses it on its own.
+    it. The rule is one-way: refuse when a delete-enabled rsync task's
+    destination equals or contains another task's destination (whole-component
+    comparison after canonicalisation; `backups` vs `backups-2` do not
+    overlap), from either side of the pair. A delete task INSIDE a plain
+    parent is fine. A syncoid destination is compared by the filesystem path
+    its dataset mounts at (read-only `zfs get mountpoint`); an unreadable
+    mountpoint refuses (fail closed), `none` is unmounted and cannot overlap.
+    Disabled other tasks count. A row whose destination cannot be resolved
+    is skipped here: the destination boundary refuses it on its own.
     """
+    mine_deletes = task.task_type != "syncoid" and bool(task.delete)
     try:
-        mine = _destination_key(task)
+        _destination_key(task)
     except (ValueError, OSError, fs.PathNotAllowed):
         return None
-    mine_deletes = task.task_type != "syncoid" and bool(task.delete)
+    mine_parts: dict[str, Optional[tuple[str, ...]]] = {}
     for other in session.exec(select(Task)).all():
         if other.id == exclude_id and exclude_id is not None:
             continue
@@ -326,23 +330,89 @@ def delete_overlap_problem(
         if not (mine_deletes or other_deletes):
             continue
         try:
-            theirs = _destination_key(other)
+            _destination_key(other)
         except (ValueError, OSError, fs.PathNotAllowed):
             continue
-        if not _conflicts(mine, theirs):
-            continue
-        if mine_deletes:
+        # Only reached when one of the pair is a delete-enabled rsync task, the
+        # sole case where a ZFS dataset's mountpoint matters.
+        try:
+            if "mine" not in mine_parts:
+                mine_parts["mine"] = _filesystem_parts(task)
+            mine = mine_parts["mine"]
+            theirs = _filesystem_parts(other)
+        except ZfsMountpointUnresolved as exc:
+            return (
+                f"cannot check this task's destination against task {other.name!r} "
+                f"({other.local_path!r}) because a ZFS mountpoint is unresolved "
+                f"({exc}); refusing rather than risk rsync --delete removing it"
+            )
+        if mine is None or theirs is None:
+            continue  # an unmounted dataset has no path for --delete to reach
+        # Directional: only the delete task's destination and what lies under it
+        # is at risk. A delete task under a plain parent is safe.
+        if mine_deletes and theirs[: len(mine)] == mine:
             return (
                 f"delete is on and this task's destination {task.local_path!r} "
                 f"equals or contains the destination of task {other.name!r} "
                 f"({other.local_path!r}); rsync --delete would remove it"
             )
-        return (
-            f"this task's destination {task.local_path!r} is the same as or inside "
-            f"the destination of task {other.name!r} ({other.local_path!r}), which "
-            f"has delete on and would remove it"
-        )
+        if other_deletes and mine[: len(theirs)] == theirs:
+            return (
+                f"this task's destination {task.local_path!r} is the same as or inside "
+                f"the destination of task {other.name!r} ({other.local_path!r}), which "
+                f"has delete on and would remove it"
+            )
     return None
+
+
+class ZfsMountpointUnresolved(Exception):
+    """A syncoid destination's mountpoint could not be read."""
+
+
+def _zfs_mountpoint(dataset: str) -> Optional[str]:
+    """The `mountpoint` property of the nearest existing ancestor-or-self.
+
+    Read-only `zfs get`. Returns the raw property value for `dataset`, or for its
+    closest existing ancestor with the remaining names appended when a receive
+    target does not exist yet (the property is inherited). Raises
+    ZfsMountpointUnresolved when zfs is missing, slow, or nothing exists.
+    """
+    import subprocess
+
+    names = dataset.split("/")
+    for cut in range(len(names), 0, -1):
+        name = "/".join(names[:cut])
+        try:
+            proc = subprocess.run(
+                ["zfs", "get", "-H", "-o", "value", "mountpoint", name],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ZfsMountpointUnresolved(type(exc).__name__) from None
+        if proc.returncode != 0:
+            continue
+        value = proc.stdout.strip()
+        if value.startswith("/"):
+            rest = names[cut:]
+            return "/".join([value.rstrip("/") or "", *rest]) or "/"
+        return value
+    raise ZfsMountpointUnresolved("dataset and ancestors not readable")
+
+
+def _filesystem_parts(task: Task) -> Optional[tuple[str, ...]]:
+    """Path components a task writes under, or None when it has no path.
+
+    rsync: the resolved destination. syncoid: the dataset's mountpoint (`none`
+    means unmounted -> None; `legacy`/unknown values are unresolved, fail closed).
+    """
+    if task.task_type != "syncoid":
+        return fs.resolve_destination(task.local_path).parts
+    value = _zfs_mountpoint(validate_zfs_destination(task.local_path))
+    if value == "none":
+        return None
+    if not value or not value.startswith("/"):
+        raise ZfsMountpointUnresolved(f"mountpoint {value!r}")
+    return Path(os.path.normpath(value)).parts
 
 
 def _conflicts(left: tuple[str, ...], right: tuple[str, ...]) -> bool:

@@ -9,6 +9,7 @@ launch test runs the REAL local rsync (a stand-in `ssh` execs the remote
 command locally) and checks the other destination on disk.
 """
 import asyncio
+import os
 import shutil
 import stat
 import subprocess
@@ -82,6 +83,10 @@ CASES = [
     (False, "backups", "backups/a", False, False),
     (False, "backups/a", "backups", False, False),
     (True, "backups/a", "backups/a/b/..", False, True),
+    # one-way rule: a delete task INSIDE a plain parent, or a plain parent
+    # ABOVE a delete child, is not at risk and must stay allowed
+    (True, "backups/a", "backups", False, False),
+    (False, "backups", "backups/a", True, False),
 ]
 
 
@@ -94,17 +99,140 @@ def test_overlap_rule_table(world, cand_delete, cand, other, other_delete, refus
         problem = runner.delete_overlap_problem(s, candidate)
     if refused:
         assert problem and "other-task" in problem
+        # the message must describe the real direction
+        if cand_delete:
+            assert "equals or contains the destination of task 'other-task'" in problem
+        else:
+            assert "is the same as or inside the destination of task 'other-task'" in problem
     else:
         assert problem is None
 
 
-def test_zfs_destinations_are_compared_by_dataset_components(world):
+ZFS_ROOTS = "cache/docker_remote"
+
+
+def _fake_mountpoints(monkeypatch, table):
+    """Stand in for `zfs get mountpoint`: dataset -> property value."""
+    monkeypatch.setattr(runner.settings, "zfs_dest_roots", ZFS_ROOTS)
+    monkeypatch.setattr(runner, "_zfs_mountpoint", lambda ds: table[ds])
+
+
+# (rsync delete path, syncoid mountpoint, refused?) relative to tmp_path
+ZFS_CASES = [
+    ("backups", "backups/app", True),
+    ("backups", "backups", True),
+    ("backups/", "backups/app/deep", True),
+    ("backups", "backups-2/app", False),
+    ("backups/app", "backups", False),  # dataset ABOVE the delete dir: not at risk
+    ("backups", "none", False),
+]
+
+
+@pytest.mark.parametrize("rsync_path,mount,refused", ZFS_CASES)
+def test_syncoid_mountpoint_vs_rsync_delete_both_directions(
+    world, monkeypatch, rsync_path, mount, refused
+):
     engine, source_id, tmp_path = world
-    _store(engine, source_id, "z", "cache/docker_remote/app", task_type="syncoid", delete=False)
+    ds = "cache/docker_remote/app"
+    value = mount if mount == "none" else str(tmp_path / mount)
+    _fake_mountpoints(monkeypatch, {ds: value})
+    # stored syncoid, candidate rsync delete (API create / update of the delete task)
+    _store(engine, source_id, "z", ds, task_type="syncoid", enabled=False)
     with Session(engine) as s:
-        # a syncoid row never makes an rsync path overlap (separate namespace)
-        rsync_delete = Task(**_payload(source_id, "r", tmp_path / "backups", delete=True))
-        assert runner.delete_overlap_problem(s, rsync_delete) is None
+        rsync_delete = Task(**_payload(source_id, "r", tmp_path / rsync_path, delete=True))
+        problem = runner.delete_overlap_problem(s, rsync_delete)
+    assert (problem is not None) == refused
+    if refused:
+        assert "'z'" in problem and "equals or contains" in problem
+    # stored rsync delete, candidate syncoid (a dataset created into the tree)
+    other_engine_id = _store(engine, source_id, "r", tmp_path / rsync_path, delete=True)
+    with Session(engine) as s:
+        sy = Task(**_payload(source_id, "z2", ds, task_type="syncoid"))
+        problem = runner.delete_overlap_problem(s, sy)
+    assert (problem is not None) == refused
+    if refused:
+        assert "'r'" in problem and "inside" in problem
+    assert other_engine_id
+
+
+def test_unresolvable_zfs_mountpoint_fails_closed_only_when_delete_is_involved(
+    world, monkeypatch
+):
+    engine, source_id, tmp_path = world
+    monkeypatch.setattr(runner.settings, "zfs_dest_roots", ZFS_ROOTS)
+
+    def boom(ds):
+        raise runner.ZfsMountpointUnresolved("zfs missing")
+
+    monkeypatch.setattr(runner, "_zfs_mountpoint", boom)
+    _store(engine, source_id, "z", "cache/docker_remote/app", task_type="syncoid")
+    with Session(engine) as s:
+        problem = runner.delete_overlap_problem(
+            s, Task(**_payload(source_id, "r", tmp_path / "backups", delete=True))
+        )
+        assert problem and "'z'" in problem and "unresolved" in problem
+        # no delete anywhere: mountpoints are never consulted
+        assert (
+            runner.delete_overlap_problem(
+                s, Task(**_payload(source_id, "r2", tmp_path / "backups"))
+            )
+            is None
+        )
+    for legacy in ("legacy", "-", ""):
+        monkeypatch.setattr(runner, "_zfs_mountpoint", lambda ds, v=legacy: v)
+        with Session(engine) as s:
+            problem = runner.delete_overlap_problem(
+                s, Task(**_payload(source_id, "r", tmp_path / "backups", delete=True))
+            )
+        assert problem and "unresolved" in problem, legacy
+
+
+FAKE_ZFS = """#!/bin/sh
+# zfs get -H -o value mountpoint <name>
+case "$6" in
+  cache/docker_remote) echo /mnt/cache/docker_remote ;;
+  cache/docker_remote/legacyds) echo legacy ;;
+  cache/docker_remote/off) echo none ;;
+  *) echo "cannot open '$6': dataset does not exist" >&2; exit 1 ;;
+esac
+"""
+
+
+@pytest.mark.parametrize(
+    "dataset,expected",
+    [
+        ("cache/docker_remote", "/mnt/cache/docker_remote"),
+        ("cache/docker_remote/new/deep", "/mnt/cache/docker_remote/new/deep"),
+        ("cache/docker_remote/off", "none"),
+        ("cache/docker_remote/legacyds", "legacy"),
+    ],
+)
+def test_zfs_mountpoint_reads_property_and_inherits_for_missing_dataset(
+    tmp_path, monkeypatch, dataset, expected
+):
+    bin_dir = tmp_path / "zbin"
+    bin_dir.mkdir()
+    z = bin_dir / "zfs"
+    z.write_text(FAKE_ZFS)
+    z.chmod(z.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{bin_dir}:" + os.environ["PATH"])
+    assert runner._zfs_mountpoint(dataset) == expected
+
+
+def test_zfs_mountpoint_without_zfs_binary_or_dataset_is_unresolved(tmp_path, monkeypatch):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    with pytest.raises(runner.ZfsMountpointUnresolved):
+        runner._zfs_mountpoint("cache/docker_remote/app")
+    bin_dir = tmp_path / "zbin"
+    bin_dir.mkdir()
+    z = bin_dir / "zfs"
+    z.write_text(FAKE_ZFS)
+    z.chmod(z.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    with pytest.raises(runner.ZfsMountpointUnresolved):
+        runner._zfs_mountpoint("other/pool/app")
 
 
 def test_syncoid_delete_flag_is_not_a_filesystem_delete(world):
@@ -192,6 +320,9 @@ exec "$@"
 def local_rsync(tmp_path, monkeypatch):
     if not shutil.which("rsync"):
         pytest.skip("rsync is not installed")
+    probe = subprocess.run(["rsync", "--info=help"], capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip("the runner's rsync argv needs GNU rsync (--info); this host has openrsync")
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     ssh = bin_dir / "ssh"
@@ -265,3 +396,49 @@ async def test_real_rsync_delete_still_deletes_without_overlap(world, local_rsyn
     assert (dest / "new.txt").read_text() == "new"
     assert not (dest / "stale.txt").exists()
     assert (sibling / "keep.txt").read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_real_rsync_control_the_same_rows_really_delete_without_the_guard(
+    world, local_rsync, monkeypatch
+):
+    """Control: with the launch guard bypassed, real GNU rsync --delete removes the
+    other task's file, so the preservation asserted above is the guard's doing."""
+    engine, source_id, tmp_path = world
+    other_dest = tmp_path / "backups" / "other"
+    other_dest.mkdir(parents=True)
+    (other_dest / "precious.txt").write_text("keep")
+    _stored(engine, source_id, tmp_path, local_rsync, "other-task", other_dest, enabled=False)
+    wide = _stored(engine, source_id, tmp_path, local_rsync, "wide", tmp_path / "backups", delete=True)
+    monkeypatch.setattr(runner, "delete_overlap_problem", lambda *a, **k: None)
+
+    run = await _run(engine, wide)
+
+    assert run.state == RunState.success, run.error_message
+    assert not (other_dest / "precious.txt").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["rsync", "zfs"])
+async def test_stored_offending_row_never_starts_a_transfer_process(world, monkeypatch, kind):
+    """Needs no rsync binary: no subprocess may be spawned at all."""
+    engine, source_id, tmp_path = world
+    spawned = []
+
+    async def spy(*args, **kwargs):
+        spawned.append(args)
+        raise AssertionError("a transfer process was started")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    if kind == "rsync":
+        _store(engine, source_id, "other-task", tmp_path / "backups" / "other", enabled=False)
+    else:
+        _fake_mountpoints(monkeypatch, {"cache/docker_remote/app": str(tmp_path / "backups" / "app")})
+        _store(engine, source_id, "other-task", "cache/docker_remote/app", task_type="syncoid", enabled=False)
+    wide = _store(engine, source_id, "wide", tmp_path / "backups", delete=True)
+
+    run = await _run(engine, wide)
+
+    assert run.state == RunState.failed
+    assert "other-task" in run.error_message
+    assert spawned == []
