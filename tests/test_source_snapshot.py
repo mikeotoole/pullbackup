@@ -580,6 +580,19 @@ def test_project_task_reads_the_snapshot_from_the_run_and_the_limit_from_the_tas
     assert (stale.state, stale.reason) == ("stale", "snapshot_too_old")
 
 
+def test_the_recovery_point_shown_with_a_blocker_is_the_snapshot_time(sqlite_engine):
+    from pullbackup.services import queue_blocker
+
+    (task,) = create_source_tasks(sqlite_engine, count=1)
+    with Session(sqlite_engine) as s:
+        s.add(Run(task_id=task.id, state=RunState.success, started_at=datetime(2026, 12, 23, 2, 10),
+                  finished_at=datetime(2026, 12, 23, 2, 40), source_snapshot="auto-2026-12-23_00-00",
+                  source_snapshot_at=datetime(2026, 12, 23, 0, 0)))
+        s.commit()
+        point = queue_blocker._recovery_point(s, s.get(Task, task.id), day(3, 0))
+    assert point["finished_at"] == "2026-12-23T00:00:00+00:00" and point["age_seconds"] == 3 * 3600
+
+
 @pytest.mark.asyncio
 async def test_a_successful_run_stores_the_snapshot_and_reports_it(sqlite_engine, remote):
     name = stamp("auto-", NOW - timedelta(hours=3))
