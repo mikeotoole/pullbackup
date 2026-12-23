@@ -136,6 +136,14 @@ and Kuma message come from the same values. Kuma's dead-man expiry includes the 
 `last_success_run_id`, `last_success_started_at` and `last_success_at` always
 identify the newest successful run, whatever the state.
 
+A task that backs up from a source ZFS snapshot (`docs/source-snapshots.md`)
+differs in two ways. Its success pays the occurrence it ran for, as any success
+does, even when the snapshot is older than that occurrence. But `last_success_at`
+is the snapshot's time (`last_success_is_snapshot` is true), and the task is
+`fresh` only while that time is no more than `source_snapshot_max_age_hours`
+old; after that it is `stale` with reason `snapshot_too_old`, and Kuma is not
+told UP.
+
 ## What Kuma DOWN means
 
 A push monitor named `pullback: <task>` is **DOWN** when the task is `stale`:

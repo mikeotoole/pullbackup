@@ -66,7 +66,7 @@ export function RunHistory() {
             {sorted.map((r) => (
               <tr key={r.id} className="border-t border-border hover:bg-panel align-top">
                 <td className="px-3 py-2 font-mono text-xs">{r.id}</td>
-                <td className="px-3 py-2"><StatusPill state={r.state} />{r.coverage === "incomplete_vanished" ? <span data-run-coverage="incomplete_vanished" className="ml-1 text-xs text-warning" title="exit 24: source files vanished; not a complete backup">incomplete</span> : null}</td>
+                <td className="px-3 py-2"><StatusPill state={r.state} />{r.coverage === "incomplete_vanished" ? <span data-run-coverage="incomplete_vanished" className="ml-1 text-xs text-warning" title="exit 24: source files vanished; not a complete backup">incomplete</span> : null}{r.source_snapshot ? <div data-run-snapshot={r.source_snapshot} className="text-xs text-muted font-mono">{r.source_snapshot}</div> : null}</td>
                 <td className="px-3 py-2 text-muted text-xs">{fmtTime(r.started_at)}</td>
                 <td className="px-3 py-2 text-muted text-xs">{fmtDur(r.started_at, r.finished_at)}</td>
                 <td className="px-3 py-2 text-muted text-xs">

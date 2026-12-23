@@ -45,6 +45,11 @@ export type Task = {
   bwlimit_kbps: number | null;
   exclude_patterns: string;
   aux_args: string;
+  /** "" = off (copy the live folder); else the source ZFS snapshot name prefix. */
+  source_snapshot_prefix: string;
+  source_snapshot_max_age_hours: number | null;
+  /** IANA zone the snapshot names are written in. */
+  source_snapshot_tz: string;
   notify_matrix: boolean;
   notify_matrix_on_success: boolean;
   kuma_enabled: boolean;
@@ -76,6 +81,8 @@ export type Task = {
   due_coverage?: string | null;
   /** Finish time of the newest SUCCESSFUL run; a later failure never advances it. */
   last_success_at?: string | null;
+  /** True when last_success_at is a source snapshot's time ("data as of"), not a finish time. */
+  last_success_is_snapshot?: boolean;
   /** The ONE successful-backup freshness projection (server: services/freshness.py). */
   freshness?: Freshness | null;
   /** Open receive-capacity circuit blocking this task, if any. */
@@ -151,6 +158,7 @@ export type Freshness = {
   last_success_run_id: number | null;
   last_success_started_at: string | null;
   last_success_at: string | null;
+  last_success_is_snapshot?: boolean;
   /** occurrence + grace, before any frozen queue allowance. */
   base_deadline_at?: string | null;
   queue_allowance_seconds?: number;
@@ -174,6 +182,9 @@ export type Run = {
   coverage?: string;
   omitted_count?: number | null;
   prior_success_run_id?: number | null;
+  /** Source ZFS snapshot this run selected ("" = live folder) and its UTC time. */
+  source_snapshot?: string;
+  source_snapshot_at?: string | null;
   log_filename: string;
 };
 

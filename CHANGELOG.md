@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in **source ZFS snapshot** for rsync tasks whose remote path is a dataset
+  root (`source_snapshot_prefix`, `source_snapshot_max_age_hours`,
+  `source_snapshot_tz`): each run copies from the newest matching snapshot
+  instead of the live folder, fails closed (no fallback to the live folder) and
+  records the snapshot on the run. The last-success time shown and reported to
+  Uptime Kuma is the snapshot time, and the task is fresh only while that is
+  within the maximum age. See `docs/source-snapshots.md`.
+
 - Name-agnostic, creation-time snapshot **retention** for syncoid destinations
   (`keep_daily` / `keep_weekly` / `keep_monthly`): runs after every transfer,
   before a transfer on a low destination and on the out-of-space path, never

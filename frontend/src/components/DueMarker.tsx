@@ -92,8 +92,9 @@ export function DueMarker({ task }: { task: Task }) {
 /** Last SUCCESSFUL backup. Separate from `last run`, which may be a failure. */
 export function LastSuccess({ task }: { task: Task }) {
   const at = task.last_success_at ?? null;
+  const snap = !!task.last_success_is_snapshot;
   return (
-    <span data-last-success={at ?? ""} title="finish time of the last successful backup">
+    <span data-last-success={at ?? ""} data-last-success-as-of={snap ? "snapshot" : ""} title={snap ? "data as of the source snapshot of the last successful backup" : "finish time of the last successful backup"}>
       {at ? relTime(at, "past") : "never"}
     </span>
   );

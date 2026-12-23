@@ -47,6 +47,9 @@ const empty: Partial<Task> = {
   bwlimit_kbps: null,
   exclude_patterns: "",
   aux_args: "",
+  source_snapshot_prefix: "",
+  source_snapshot_max_age_hours: null,
+  source_snapshot_tz: "UTC",
   notify_matrix: false,
   notify_matrix_on_success: false,
   kuma_enabled: false,
@@ -126,7 +129,17 @@ export function TaskForm() {
           throw new Error("Local path must be one of the configured destination roots, or beneath one.");
         }
       }
-      return editing ? api.updateTask(Number(id), form) : api.createTask(form);
+      const prefix = isSyncoid ? "" : (form.source_snapshot_prefix ?? "").trim();
+      // The age only means something with a prefix; a cleared prefix must send
+      // the setting fully OFF (the API refuses an age without a prefix, and a
+      // hidden input would otherwise still hold its old value).
+      const body: Partial<Task> = {
+        ...form,
+        source_snapshot_prefix: prefix,
+        source_snapshot_max_age_hours: prefix ? (form.source_snapshot_max_age_hours ?? null) : null,
+        source_snapshot_tz: (form.source_snapshot_tz ?? "").trim() || "UTC",
+      };
+      return editing ? api.updateTask(Number(id), body) : api.createTask(body);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["tasks"] });
@@ -284,6 +297,20 @@ export function TaskForm() {
           <Field label="auxiliary args (raw)">
             <input value={form.aux_args ?? ""} onChange={e => set("aux_args", e.target.value)} placeholder="--rsync-path='sudo /usr/bin/rsync'" />
           </Field>
+          <Field label="source snapshot prefix (blank = copy the live folder)">
+            <input aria-label="source snapshot prefix" value={form.source_snapshot_prefix ?? ""} onChange={e => set("source_snapshot_prefix", e.target.value)} placeholder="auto-" />
+          </Field>
+          {!!form.source_snapshot_prefix && <>
+            <Field label="maximum snapshot age (hours)">
+              <input aria-label="source snapshot max age hours" type="number" min={1} value={form.source_snapshot_max_age_hours ?? ""} onChange={e => set("source_snapshot_max_age_hours", e.target.value ? Number(e.target.value) : null)} placeholder="e.g. 26" />
+            </Field>
+            <Field label="time zone of the snapshot names">
+              <input aria-label="source snapshot time zone" value={form.source_snapshot_tz ?? ""} onChange={e => set("source_snapshot_tz", e.target.value)} placeholder="UTC" />
+            </Field>
+            <div className="text-xs text-muted" data-testid="source-snapshot-hint">
+              The remote path must be the dataset root and end in "/" (for example /mnt/pool0/gitea/). Each run copies from the newest source ZFS snapshot named {form.source_snapshot_prefix}YYYY-MM-DD_HH-MM, reading that name in the time zone above (an IANA name such as America/Denver). It fails, and never falls back to the live folder, if there is none, the listing fails, or the newest is older than the maximum. The task cannot use -R/--relative or --rsync-path with a snapshot: the remote rsync command comes from the sudo setting. The task shows the snapshot's time as the time of its data.
+            </div>
+          </>}
           </>}
         </Section>
 

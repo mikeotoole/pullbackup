@@ -38,6 +38,14 @@ export function RunDetail() {
           <div><span className="text-muted">Exit code:</span> {run.exit_code ?? "—"}</div>
           <div><span className="text-muted">Files:</span> {run.files_transferred ?? "—"}</div>
           <div><span className="text-muted">Bytes:</span> {run.bytes_transferred?.toLocaleString() ?? "—"}</div>
+          {run.source_snapshot ? (
+            <div className="col-span-2" data-run-snapshot={run.source_snapshot}>
+              <span className="text-muted">Source snapshot:</span> {run.source_snapshot}{run.source_snapshot_at ? ` (${run.source_snapshot_at} UTC)` : ""}
+              {run.state === "success" && run.source_snapshot_at ? (
+                <span data-data-as-of={run.source_snapshot_at}> — data as of {run.source_snapshot_at} UTC, not the finish time</span>
+              ) : null}
+            </div>
+          ) : null}
           {run.coverage === "incomplete_vanished" && (
             <div className="col-span-2" data-run-coverage="incomplete_vanished">
               <span className="text-muted">Coverage:</span> incomplete — {run.omitted_count ?? "?"} source entries vanished; last complete success {run.prior_success_run_id ? `was run #${run.prior_success_run_id}` : "none"}
