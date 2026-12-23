@@ -71,7 +71,8 @@ class TaskFields(BaseModel):
     aux_args: str = ""
     # Opt-in source ZFS snapshot (services/source_snapshot.py); "" = off.
     source_snapshot_prefix: str = ""
-    source_snapshot_max_age_hours: Optional[int] = Field(default=None, ge=1, le=source_snapshot.MAX_AGE_HOURS)
+    # Bounds are decided by source_snapshot.age_in_bounds (via config_problem), not here.
+    source_snapshot_max_age_hours: Optional[int] = None
     # IANA zone the snapshot NAMES are written in (they carry no zone).
     source_snapshot_tz: str = source_snapshot.DEFAULT_ZONE
     notify_matrix: bool = False
@@ -81,6 +82,15 @@ class TaskFields(BaseModel):
 
 class TaskIn(TaskFields):
     """Write model: everything accepted from a client passes the boundary checks."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def null_exclude_is_empty_with_a_snapshot(cls, data):
+        # With a source snapshot, exclude_patterns is "" or null; null is stored as "".
+        # With the setting off, null stays a type error as before.
+        if isinstance(data, dict) and data.get("exclude_patterns", "") is None and data.get("source_snapshot_prefix"):
+            data = {**data, "exclude_patterns": ""}
+        return data
 
     def _validate_source_snapshot(self) -> None:
         prefix, age = self.source_snapshot_prefix, self.source_snapshot_max_age_hours

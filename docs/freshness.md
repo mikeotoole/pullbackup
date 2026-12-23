@@ -134,12 +134,15 @@ and Kuma message come from the same values. Kuma's dead-man expiry includes the 
 | Unknown due-work status | treated as no evidence; never promoted to fresh |
 
 `last_success_run_id`, `last_success_started_at` and `last_success_at` always
-identify the newest successful run, whatever the state.
+identify the newest successful run, whatever the state. (With a source snapshot,
+`last_success_at` is that run's snapshot time if it recorded one, else its finish time.)
 
 A task that backs up from a source ZFS snapshot (`docs/source-snapshots.md`)
 differs in two ways. Its success pays the occurrence it ran for, as any success
-does, even when the snapshot is older than that occurrence. But `last_success_at`
-is the snapshot's time (`last_success_is_snapshot` is true), and one rule is
+does, even when the snapshot is older than that occurrence. But when the newest
+successful run recorded a snapshot, `last_success_at`
+is the snapshot's time (`last_success_is_snapshot` is true; a newer successful
+live-folder run reports its own finish time instead), and one rule is
 applied last, over every state except `disabled`: with the setting on, the task
 is `stale` (reason `no_snapshot_success`, `snapshot_too_old`, or
 `snapshot_age_invalid` for a stored maximum age outside 1 to 8760) when its latest

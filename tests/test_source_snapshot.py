@@ -1151,6 +1151,43 @@ def test_a_snapshot_name_outside_the_allowlist_is_never_chosen():
         ss.choose(wild, "a*-", ZoneInfo("UTC"), now, 24)
 
 
+def test_the_whole_chosen_name_is_allowlisted_not_only_the_prefix():
+    # A valid prefix and a timestamp that parses (the stamp regex's \d takes the
+    # full-width zero) but whose name has a non-ASCII character.
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    name = "auto-2026-12-22_0\uff10-00"
+    assert ss.PREFIX_PATTERN.fullmatch("auto-") and not ss.NAME_PATTERN.fullmatch(name)
+    ss.parse_stamp(name, "auto-", ZoneInfo("UTC"))  # the timestamp alone is accepted
+    with pytest.raises(ss.SnapshotError, match="not allowed"):
+        ss.choose([ss.Entry(name, "d")], "auto-", ZoneInfo("UTC"), now, 24)
+
+
+@pytest.mark.asyncio
+async def test_a_non_ascii_chosen_name_fails_with_one_listing_and_no_transfer(sqlite_engine, remote):
+    remote.snapshot("auto-2026-12-22_0\uff10-00", {"a": "a"})
+    sentinel(remote)
+    run = await execute(sqlite_engine, configure(sqlite_engine, **SNAP))
+    assert run.state == RunState.failed and run.error_message.startswith("source snapshot: ")
+    assert len(remote.calls()) == 1 and files(remote) == {"previous.txt": "keep me"}
+
+
+def test_explicit_json_null_exclude_patterns_is_accepted_with_the_setting_on_only(api_roots):
+    on = TaskIn(**payload(**{**ON, "exclude_patterns": None}))
+    assert on.exclude_patterns == ""
+    with pytest.raises(ValidationError):  # setting off: the contract is unchanged
+        TaskIn(**payload(exclude_patterns=None))
+
+
+@pytest.mark.parametrize("age", [0, -1, 8761, 10**16])
+def test_the_api_rejects_an_age_through_the_shared_check(api_roots, monkeypatch, age):
+    seen = []
+    real = ss.age_in_bounds
+    monkeypatch.setattr(ss, "age_in_bounds", lambda h: (seen.append(h), real(h))[1])
+    with pytest.raises(ValidationError, match="source_snapshot_max_age_hours must be 1-"):
+        TaskIn(**payload(**{**ON, "source_snapshot_max_age_hours": age}))
+    assert age in seen  # the rejecting decision was the shared predicate's
+
+
 BAD_AGES = [0, -1, 8761, 10**16, None, True, 26.0, "26"]
 
 

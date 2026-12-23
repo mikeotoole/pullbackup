@@ -39,8 +39,9 @@ not named here is refused.
   `^/(?:[A-Za-z0-9_.-]+/)+$` in full (for example `/mnt/pool0/gitea/`), with no
   `.` or `..` segment. Anything else is refused, including rsync wildcards
   (`store[1]/`, `*`, `?`), spaces, `:` and a relative path.
-- The snapshot prefix and the chosen snapshot's name match `[A-Za-z0-9_.:-]+` in
-  full (the prefix is also 1 to 64 long).
+- The snapshot prefix matches `[A-Za-z0-9_.:-]+` in full and is 1 to 64 long.
+  (The chosen snapshot's own name is checked against the same pattern later, after
+  the listing; see "What a run does".)
 - The maximum age is present and 1 to 8760 hours, for a stored task as well as
   a new one. The API, the run and the freshness projection share one check of it.
 - Only the structured options of the Gitea task may be on: `archive`,
@@ -49,15 +50,17 @@ not named here is refused.
   skips the snapshot's directories and copies nothing). The other rsync switches (`compress`, `quiet`,
   `preserve_permissions`, `delay_updates`) must be off. Note that a new task has
   `compress` and `delay_updates` on, so switch them off when you turn this on.
-- `exclude_patterns` is exactly the empty string (or null). A value of only
-  spaces or newlines is refused too.
+- `exclude_patterns` is exactly the empty string, or null (the API accepts an
+  explicit null here and stores it as the empty string). A value of only spaces
+  or newlines is refused too. With the setting off, null is refused as before.
 - `aux_args` is empty or made only of `--info=` tokens whose comma-separated
   words are `stats`, `progress` or `name`, each with an optional level
   (`stats0`-`stats3`, `progress0`-`progress2`, `name0`-`name2`), in lower case.
   `--info=help` (exits without copying) and `--info=none`, `nonreg` or `skip`
   (can hide skipped-file warnings) are refused.
 
-This is a static check of the saved fields. The API does not contact the
+The checks above are static, over the saved fields, and run before anything is
+listed. The API does not contact the
 source. Whether `remote_path` really is a dataset root is learned when a run
 lists `<remote_path>.zfs/snapshot/`: a wrong path makes that listing fail and
 the run fails. Nothing ever looks in a parent directory.
@@ -74,9 +77,10 @@ plain `rsync` when it is off, for the listing and the transfer alike.
    task's time zone.
 3. Fails the run, before the destination is opened and before any transfer, if
    the listing fails for any reason, no snapshot has the prefix, a name with the
-   prefix does not parse, the newest is not a directory, is dated in the
-   future (more than 5 minutes), or is older than the maximum age. There is no
-   fallback to the live folder.
+   prefix does not parse, the newest one's full name has a character outside
+   `[A-Za-z0-9_.:-]` (checked here, after listing, on the whole name), the newest
+   is not a directory, is dated in the future (more than 5 minutes), or is older
+   than the maximum age. There is no fallback to the live folder.
 4. Copies `<remote_path>.zfs/snapshot/<name>/` with the task's options and
    records the snapshot name and time on the run.
 
@@ -102,19 +106,30 @@ task that is already stale for another reason keeps that reason. Successful runs
 of the live folder from before the setting was turned on are still shown as
 history; they do not make the task fresh.
 
-Run history and the task's data time are two different things. The run list
-shows every run, so it can show a newer run (for example a live-folder run, or a
-run still going) than the one the task's data time comes from. The task's data
-time always comes from the snapshot of its latest successful snapshot run.
+Run history, the reported last-success time and the freshness gate are three
+separate reads:
+
+- The run list (the history endpoint, which returns only the most recent runs, 50
+  by default) can show a newer run than the one the task's data time comes from:
+  a run still pending or running, a failed or cancelled run, or a successful
+  live-folder run from before the setting was turned on.
+- The reported last-success time (API, task list, Kuma message) comes from the
+  newest successful run of any kind. If that run recorded a snapshot, the time is
+  the snapshot's; if it is a live-folder run with no snapshot, it is that run's
+  finish time.
+- The freshness gate looks separately at the newest successful run that recorded a
+  snapshot. A newer successful live-folder run does not replace it, and does not
+  make the task fresh.
 
 Separately, a successful run pays the schedule occurrence it belongs to, as any
 success does. It does so even when its snapshot is older than that occurrence:
 a run at 02:10 that copied the 00:00 snapshot pays the 02:10 occurrence. That is
 intended.
 
-The task's last-success time in the API, the task list and the Uptime Kuma
-message is the snapshot time (00:00 in the example, not the 02:40 the run
-finished), and the Kuma message says "data as of" instead of "finished".
+When the newest successful run recorded a snapshot, the task's last-success time
+in the API, the task list and the Uptime Kuma message is the snapshot time
+(00:00 in the example, not the 02:40 the run finished), and the Kuma message says
+"data as of" instead of "finished".
 
 The run page shows the selected snapshot for any run that got as far as
 choosing one. It says "data as of" only for a run that succeeded.
