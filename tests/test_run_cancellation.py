@@ -817,7 +817,7 @@ async def test_a_command_shaping_field_is_locked_while_a_run_is_active(
         # The write model accepts the prefix and the age only together, with a
         # dataset-root path; change them as a unit (the 409 still names `field`).
         changes.update(source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26,
-                       remote_path="/remote/changed/")
+                       remote_path="/remote/changed/", compress=False, delay_updates=False)
         value = changes[field]
     admission = await runner.admit_run(task.id)
 
