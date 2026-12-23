@@ -35,14 +35,22 @@ a task already stored fails before it lists or transfers anything, unless the
 task stays inside an ALLOWLIST. There is no list of forbidden options: anything
 not named here is refused.
 
-- `remote_path` ends in `/` (for example `/mnt/pool0/gitea/`) and has no `/./`.
+- `remote_path` ends in `/` (for example `/mnt/pool0/gitea/`), has no `/./`, and
+  does not start with `:` (rsync would read `host::path` as a daemon module).
+- The maximum age is present and 1 to 8760 hours, for a stored task as well as
+  a new one.
 - Only the structured options of the Gitea task may be on: `archive`,
   `recursive`, `times`, `delete`, `preserve_xattrs`, `use_sudo`, and a
-  bandwidth limit. The other rsync switches (`compress`, `quiet`,
+  bandwidth limit, and `archive` or `recursive` is on (without either, rsync
+  skips the snapshot's directories and copies nothing). The other rsync switches (`compress`, `quiet`,
   `preserve_permissions`, `delay_updates`) must be off. Note that a new task has
   `compress` and `delay_updates` on, so switch them off when you turn this on.
 - `exclude_patterns` is empty.
-- `aux_args` is empty or made only of `--info=...` tokens.
+- `aux_args` is empty or made only of `--info=` tokens whose comma-separated
+  words are `stats`, `progress` or `name`, each with an optional level
+  (`stats0`-`stats3`, `progress0`-`progress2`, `name0`-`name2`), in lower case.
+  `--info=help` (exits without copying) and `--info=none`, `nonreg` or `skip`
+  (can hide skipped-file warnings) are refused.
 
 This is a static check of the saved fields. The API does not contact the
 source. Whether `remote_path` really is a dataset root is learned when a run

@@ -357,6 +357,24 @@ def missing_catalogue(monkeypatch):
 
 
 # name -> (what to put in the fake remote, extra task fields, monkeypatch hook, listings expected)
+INFO_REFUSED = {
+    "help": "--info=help",
+    "help_upper": "--info=HELP",
+    "help_in_list": "--info=progress2,help",
+    "help_second_token": "--info=stats2 --info=help",
+    "none": "--info=NONE",
+    "none_lower": "--info=none",
+    "all": "--info=all",
+    "nonreg0": "--info=NONREG0",
+    "nonreg": "--info=nonreg",
+    "skip": "--info=skip0",
+    "no_prefix": "--info=nostats",
+    "stats_too_high": "--info=stats9",
+    "empty": "--info=",
+    "empty_word": "--info=stats2,",
+    "unknown_word": "--info=bogus",
+    "space_in_word": "--info=stats2 ,help",
+}
 FAILURES = {
     "no_snapshots_at_all": (put_nothing, {}, None, 1),
     "no_matching_prefix": (put_none, {}, None, 1),
@@ -387,6 +405,14 @@ FAILURES = {
             "exclude_patterns": {"exclude_patterns": "/skip.txt\n"},
             "compress_on": {"compress": True},
             "info_then_other": {"aux_args": "--info=progress2 --partial"},
+            # an --info= token is not safe merely for its prefix: HELP exits 0 before any
+            # copy; NONREG0/NONE hide the skipped-file warning a success relies on
+            **{f"info_{k}": {"aux_args": v} for k, v in INFO_REFUSED.items()},
+            "no_recursion_at_all": {"archive": False, "recursive": False},
+            "leading_colon_path": {"remote_path": ":module/"},
+            "age_missing": {"source_snapshot_max_age_hours": None},
+            "age_zero": {"source_snapshot_max_age_hours": 0},
+            "age_above_a_year": {"source_snapshot_max_age_hours": 24 * 365 + 1},
         }.items()
     },
 }
@@ -755,6 +781,108 @@ async def test_a_successful_run_stores_the_snapshot_and_reports_it(sqlite_engine
     assert f.last_success_is_snapshot and f.last_success_at < run.finished_at.replace(tzinfo=UTC) - timedelta(hours=2)
 
 
+def _run(task_id, state, started, finished, snapshot_at=None):
+    return Run(
+        task_id=task_id, state=state, started_at=started, finished_at=finished,
+        source_snapshot="" if snapshot_at is None else f"auto-{snapshot_at:%Y-%m-%d_%H-%M}",
+        source_snapshot_at=snapshot_at,
+    )
+
+
+def test_only_a_successful_snapshot_run_is_data_coverage(sqlite_engine, clock):
+    """Expired successful snapshot + newer live success + newer FAILED snapshot selection.
+
+    At 03:00 the schedule alone says UP (the 02:10 live success pays the occurrence), so
+    only the data rule can make the task stale: a failed run's selected snapshot must not
+    count as data, a live run has no snapshot, and a new genuine snapshot success restores UP.
+    """
+    (task,) = create_source_tasks(sqlite_engine, count=1)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task.id)
+        t.cron, t.schedule_epoch_at = "10 2 * * *", datetime(2026, 1, 1)
+        t.source_snapshot_prefix, t.source_snapshot_max_age_hours = "auto-", 26
+        s.add(t)
+        # expired: its snapshot (22nd 00:00) is 27h old at 03:00 on the 23rd
+        s.add(_run(t.id, RunState.success, datetime(2026, 12, 22, 2, 10), datetime(2026, 12, 22, 2, 40),
+                   datetime(2026, 12, 22, 0, 0)))
+        # a newer live-only success (no snapshot) pays the schedule
+        s.add(_run(t.id, RunState.success, datetime(2026, 12, 23, 2, 10), datetime(2026, 12, 23, 2, 40)))
+        # a newer FAILED run that selected a recent snapshot
+        for state in (RunState.failed, RunState.cancelled):
+            s.add(_run(t.id, state, datetime(2026, 12, 23, 2, 45), datetime(2026, 12, 23, 2, 50),
+                       datetime(2026, 12, 23, 0, 0)))
+        s.commit()
+        t = s.get(Task, task.id)
+        stale = freshness.project_task(s, t, now=day(3, 0))
+        assert (stale.state, stale.reason, stale.kuma_status) == ("stale", "snapshot_too_old", "down")
+        assert stale.last_success_at == day(2, 40)  # live history is still shown
+        # setting off: the same rows are an ordinary fresh task
+        t.source_snapshot_prefix, t.source_snapshot_max_age_hours = "", None
+        s.add(t)
+        s.commit()
+        assert freshness.project_task(s, t, now=day(3, 0)).kuma_status == "up"
+        t.source_snapshot_prefix, t.source_snapshot_max_age_hours = "auto-", 26
+        s.add(t)
+        # a genuine new snapshot success restores UP
+        s.add(_run(t.id, RunState.success, datetime(2026, 12, 23, 2, 55), datetime(2026, 12, 23, 2, 58),
+                   datetime(2026, 12, 23, 0, 0)))
+        s.commit()
+        fresh = freshness.project_task(s, t, now=day(3, 0))
+    assert (fresh.state, fresh.kuma_status, fresh.last_success_at) == ("fresh", "up", day(0, 0))
+
+
+# ------------------------------------------------------------ saving is static
+
+
+@pytest.fixture
+def save_env(sqlite_engine, api_roots, monkeypatch):
+    """Create/update called directly; anything that would touch the network fails the test."""
+    from pullbackup.api import tasks as tasks_api
+    from pullbackup.services import scheduler
+
+    network = []
+
+    async def no_subprocess(*args, **kwargs):
+        network.append(args)
+        raise AssertionError(f"saving a task launched {args}")
+
+    async def no_listing(*args, **kwargs):
+        network.append(args)
+        raise AssertionError("saving a task listed source snapshots")
+
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", no_subprocess)
+    monkeypatch.setattr(runner, "_select_source_snapshot", no_listing)
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: None)  # unrelated: no Kuma configured
+    monkeypatch.setattr(scheduler, "upsert_job", lambda task: None)
+    monkeypatch.setattr(scheduler, "next_run_at", lambda task: None)
+    return tasks_api, network
+
+
+@pytest.mark.asyncio
+async def test_post_and_patch_persist_the_setting_without_any_source_listing(save_env, sqlite_engine):
+    tasks_api, network = save_env
+    (existing,) = create_source_tasks(sqlite_engine, count=1)
+    body = dict(
+        name="snap", source_id=existing.source_id, remote_path=DATASET, local_path=existing.local_path,
+        cron="0 3 * * *", source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26,
+        source_snapshot_tz="America/Denver", **OFF,
+    )
+    # the path names no catalogue anywhere: the old save-time listing would have refused it
+    with Session(sqlite_engine) as s:
+        out = await tasks_api.create_task(TaskIn(**body), s)
+        created = s.get(Task, out.id)
+        assert (created.source_snapshot_prefix, created.source_snapshot_max_age_hours,
+                created.source_snapshot_tz) == ("auto-", 26, "America/Denver")
+    with Session(sqlite_engine) as s:
+        patched = await tasks_api.update_task(
+            existing.id, TaskIn(**{**body, "name": "patched", "source_snapshot_max_age_hours": 48}), s
+        )
+        stored = s.get(Task, existing.id)
+        assert (stored.source_snapshot_prefix, stored.source_snapshot_max_age_hours) == ("auto-", 48)
+        assert patched.source_snapshot_max_age_hours == 48
+    assert network == []
+
+
 # ------------------------------------------------------------ API validation
 
 
@@ -813,6 +941,9 @@ API_REJECTS = {
         }.items()
     },
     "exclude_patterns": {**ON, "exclude_patterns": "/skip.txt"},
+    **{f"info_{k}": {**ON, "aux_args": v} for k, v in INFO_REFUSED.items()},
+    "no_recursion_at_all": {**ON, "archive": False, "recursive": False},
+    "leading_colon_path": {**ON, "remote_path": ":module/"},
     "exclude_patterns_second_line": {**ON, "exclude_patterns": "\n  \n/skip.txt\n"},
     **{f"{name}_on": {**ON, name: True} for name in ("compress", "quiet", "preserve_permissions", "delay_updates")},
 }
@@ -844,13 +975,19 @@ API_ACCEPTS = {
                         "preserve_xattrs": True, "use_sudo": True, "bwlimit_kbps": 5000},
     "not_archive": {"archive": False, "recursive": True, "times": False},
     "info_tokens": {"aux_args": "--info=progress2 --info=stats2"},
+    "info_grammar": {"aux_args": "--info=stats0,stats1,stats2,stats3 --info=progress0,progress1,progress2,name0,name1,name2"},
+    "archive_alone": {"archive": True, "recursive": False},
+    "recursive_alone": {"archive": False, "recursive": True},
+    "age_one_hour": {"source_snapshot_max_age_hours": 1},
+    "age_one_year": {"source_snapshot_max_age_hours": 24 * 365},
 }
 
 
 @pytest.mark.parametrize("name", sorted(API_ACCEPTS))
 def test_api_accepts_a_dataset_root(api_roots, name):
     on = TaskIn(**payload(**{**ON, **API_ACCEPTS[name]}))
-    assert (on.source_snapshot_prefix, on.source_snapshot_max_age_hours) == ("auto-", 26)
+    assert on.source_snapshot_prefix == "auto-"
+    assert on.source_snapshot_max_age_hours == API_ACCEPTS[name].get("source_snapshot_max_age_hours", 26)
 
 
 # ---- stored-row and API checks share one function (below)
@@ -867,7 +1004,7 @@ def test_the_api_check_and_the_run_check_are_one_function():
     # The run re-checks a STORED task with the very function the API uses.
     def task(**over):
         return Task(**{"name": "t", "source_id": 1, "remote_path": "/a/", "local_path": "/l",
-                       "cron": "* * * * *", **OFF, **over})
+                       "cron": "* * * * *", "source_snapshot_max_age_hours": 26, **OFF, **over})
 
     assert ss.config_problem(task()) is None
     assert ss.config_problem(task(aux_args="--info=stats2")) is None

@@ -41,6 +41,13 @@ _LIST_LINE = re.compile(r"^(\S{10})\s+\S+\s+\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2
 # use_sudo - and bwlimit_kbps are free.)
 MUST_BE_OFF = ("compress", "quiet", "preserve_permissions", "delay_updates")
 
+# Snapshot-run `--info=` words: the output-detail flags only. Anything else (help,
+# which exits 0 before copying; none/all/nonreg/skip, which can hide the warnings a
+# success is judged by) is refused. Case-sensitive: GNU rsync reads words
+# case-insensitively, so an upper-case spelling is refused rather than reasoned about.
+INFO_WORD = re.compile(r"(?:stats[0-3]?|progress[0-2]?|name[0-2]?)")
+MAX_AGE_HOURS = 24 * 365
+
 
 class SnapshotError(Exception):
     """The source snapshot could not be chosen; the run must fail, untransferred."""
@@ -81,18 +88,29 @@ def config_problem(task) -> Optional[str]:
     Static: reads only the task's own fields, never the network.
     """
     path = task.remote_path
+    age = task.source_snapshot_max_age_hours
+    if not isinstance(age, int) or isinstance(age, bool) or not 1 <= age <= MAX_AGE_HOURS:
+        return f"source_snapshot_max_age_hours must be 1-{MAX_AGE_HOURS} when a source snapshot is used"
     if not path.endswith("/"):
         return "remote_path must end in '/' when a source snapshot is used"
+    if path.startswith(":"):
+        return "remote_path must not start with ':' when a source snapshot is used"
     if "." in path.split("/"):
         return "remote_path must not contain '/./' when a source snapshot is used"
+    if not (task.archive or task.recursive):
+        return "archive or recursive must be on when a source snapshot is used (a directory is otherwise skipped)"
     for name in MUST_BE_OFF:
         if getattr(task, name):
             return f"option {name} must be off when a source snapshot is used"
     if (task.exclude_patterns or "").strip():
         return "exclude_patterns must be empty when a source snapshot is used"
     for token in (task.aux_args or "").split():
-        if not token.startswith("--info="):
-            return f"extra argument {token!r} is not allowed with a source snapshot (only --info=...)"
+        words = token[len("--info="):].split(",") if token.startswith("--info=") else None
+        if words is None or not all(INFO_WORD.fullmatch(w) for w in words):
+            return (
+                f"extra argument {token!r} is not allowed with a source snapshot "
+                "(only --info= with stats, progress or name words)"
+            )
     return None
 
 

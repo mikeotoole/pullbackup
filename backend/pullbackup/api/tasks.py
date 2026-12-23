@@ -71,7 +71,7 @@ class TaskFields(BaseModel):
     aux_args: str = ""
     # Opt-in source ZFS snapshot (services/source_snapshot.py); "" = off.
     source_snapshot_prefix: str = ""
-    source_snapshot_max_age_hours: Optional[int] = Field(default=None, ge=1, le=24 * 365)
+    source_snapshot_max_age_hours: Optional[int] = Field(default=None, ge=1, le=source_snapshot.MAX_AGE_HOURS)
     # IANA zone the snapshot NAMES are written in (they carry no zone).
     source_snapshot_tz: str = source_snapshot.DEFAULT_ZONE
     notify_matrix: bool = False
