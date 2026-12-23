@@ -356,6 +356,45 @@ def missing_catalogue(monkeypatch):
     )
 
 
+WHITESPACE_EXCLUDES = {
+    "space": " ",
+    "newline": "\n",
+    "tab": "\t",
+    "blank_lines": "\n  \n",
+    "crlf": "\r\n",
+}
+# Remote paths outside ^/(?:[A-Za-z0-9_.-]+/)+$ (or with a '.'/'..' segment). `store[1]/` is an
+# rsync wildcard: it would expand to a different directory than the one named.
+BAD_PATHS = {
+    "wildcard_bracket": "/mnt/pool0/store[1]/",
+    "wildcard_star": "/mnt/pool0/*/",
+    "wildcard_question": "/mnt/pool0/gite?/",
+    "relative": "mnt/pool0/gitea/",
+    "relative_wildcard": "store[1]/",
+    "dotdot": "/mnt/../etc/",
+    "dotdot_only": "/../",
+    "dot_segment": "/mnt/./gitea/",
+    "double_slash": "/mnt//gitea/",
+    "root_only": "/",
+    "space": "/mnt/pool 0/gitea/",
+    "colon": "/mnt/a:b/",
+    "backslash": "/mnt/a\\b/",
+    "brace": "/mnt/{a,b}/",
+    "dollar": "/mnt/$HOME/",
+    "newline": "/mnt/pool0/gitea/\n",
+    "newline_inside": "/mnt/a\nb/",
+    "unicode": "/mnt/pool0/gité/",
+    "empty": "",
+}
+BAD_PREFIXES = {
+    "wildcard": "auto-*",
+    "bracket": "auto-[",
+    "space": "auto ",
+    "slash": "a/b",
+    "newline": "auto-\n",
+    "too_long": "x" * 65,
+}
+
 # name -> (what to put in the fake remote, extra task fields, monkeypatch hook, listings expected)
 INFO_REFUSED = {
     "help": "--info=help",
@@ -413,6 +452,12 @@ FAILURES = {
             "age_missing": {"source_snapshot_max_age_hours": None},
             "age_zero": {"source_snapshot_max_age_hours": 0},
             "age_above_a_year": {"source_snapshot_max_age_hours": 24 * 365 + 1},
+            "age_far_above": {"source_snapshot_max_age_hours": 10**16},
+            "age_negative": {"source_snapshot_max_age_hours": -5},
+            # exclude_patterns is exactly "" (or null): whitespace is a pattern rsync would read
+            **{f"exclude_{k}": {"exclude_patterns": v} for k, v in WHITESPACE_EXCLUDES.items()},
+            **{f"path_{k}": {"remote_path": v} for k, v in BAD_PATHS.items()},
+            **{f"prefix_{k}": {"source_snapshot_prefix": v} for k, v in BAD_PREFIXES.items()},
         }.items()
     },
 }
@@ -946,6 +991,10 @@ API_REJECTS = {
     "leading_colon_path": {**ON, "remote_path": ":module/"},
     "exclude_patterns_second_line": {**ON, "exclude_patterns": "\n  \n/skip.txt\n"},
     **{f"{name}_on": {**ON, name: True} for name in ("compress", "quiet", "preserve_permissions", "delay_updates")},
+    **{f"exclude_{k}": {**ON, "exclude_patterns": v} for k, v in WHITESPACE_EXCLUDES.items()},
+    **{f"path_{k}": {**ON, "remote_path": v} for k, v in BAD_PATHS.items()},
+    **{f"prefix_{k}": {**ON, "source_snapshot_prefix": v} for k, v in BAD_PREFIXES.items()},
+    "age_far_above": {**ON, "source_snapshot_max_age_hours": 10**16},
 }
 
 
@@ -1004,7 +1053,8 @@ def test_the_api_check_and_the_run_check_are_one_function():
     # The run re-checks a STORED task with the very function the API uses.
     def task(**over):
         return Task(**{"name": "t", "source_id": 1, "remote_path": "/a/", "local_path": "/l",
-                       "cron": "* * * * *", "source_snapshot_max_age_hours": 26, **OFF, **over})
+                       "cron": "* * * * *", "source_snapshot_max_age_hours": 26,
+                       "source_snapshot_prefix": "auto-", **OFF, **over})
 
     assert ss.config_problem(task()) is None
     assert ss.config_problem(task(aux_args="--info=stats2")) is None
@@ -1040,3 +1090,121 @@ def test_a_missing_source_directory_deletes_nothing_at_the_destination(tmp_path)
         "previous.txt": "keep me",
         "sub/deeper.txt": "keep me too",
     }
+
+
+# ------------------------------------------------------------ closing the review findings
+
+
+def test_exclude_patterns_null_and_empty_are_accepted_and_the_check_is_exact(api_roots):
+    assert TaskIn(**payload(**{**ON, "exclude_patterns": ""})).exclude_patterns == ""
+    task = Task(name="t", source_id=1, remote_path="/a/", local_path="/l", cron="* * * * *",
+                source_snapshot_prefix="auto-", source_snapshot_max_age_hours=26, **OFF)
+    task.exclude_patterns = None
+    assert ss.config_problem(task) is None
+    for text in WHITESPACE_EXCLUDES.values():
+        task.exclude_patterns = text
+        assert ss.config_problem(task), repr(text)
+
+
+API_PATH_ACCEPTS = ["/mnt/pool0/gitea/", "/a/", "/a.b/c_d-e/", "/A1/b2/c3/", "/.hidden/x/", "/a..b/"]
+
+
+@pytest.mark.parametrize("path", API_PATH_ACCEPTS)
+def test_the_path_allowlist_accepts_plain_directories(api_roots, path):
+    assert TaskIn(**payload(**{**ON, "remote_path": path})).remote_path == path
+
+
+@pytest.mark.parametrize("path", ["/.", "/./", "/../", "/a/../", "/a/./b/", "/.../" + "../"])
+def test_dot_and_dotdot_segments_are_refused(api_roots, path):
+    with pytest.raises(ValidationError):
+        TaskIn(**payload(**{**ON, "remote_path": path}))
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_path_is_refused_at_the_api_and_before_launch_with_the_destination_unchanged(
+    save_env, sqlite_engine, remote
+):
+    tasks_api, network = save_env
+    body = dict(name="w", source_id=1, remote_path="/mnt/pool0/store[1]/",
+                local_path=str(runner.settings.data_dir / "x"), cron="0 3 * * *", **ON)
+    with pytest.raises(ValidationError):
+        TaskIn(**body)
+    assert network == []  # nothing was listed or launched while saving
+    remote.snapshot(stamp("auto-", NOW - timedelta(hours=1)), {"a": "a"}, base="/mnt/pool0/store1/")
+    sentinel(remote)
+    run = await execute(sqlite_engine, configure(sqlite_engine, remote_path="/mnt/pool0/store[1]/", **SNAP))
+    assert run.state == RunState.failed and run.error_message.startswith("source snapshot: ")
+    assert remote.calls() == []  # no listing, no transfer: rsync never saw the wildcard
+    assert files(remote) == {"previous.txt": "keep me"}
+
+
+def test_a_snapshot_name_outside_the_allowlist_is_never_chosen():
+    entries = [ss.Entry("au to-2026-12-22_00-00", "d")]
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    with pytest.raises(ss.SnapshotError):
+        ss.choose(entries, "au to-", ZoneInfo("UTC"), now, 24)
+    wild = [ss.Entry("a*-2026-12-22_00-00", "d")]
+    with pytest.raises(ss.SnapshotError):
+        ss.choose(wild, "a*-", ZoneInfo("UTC"), now, 24)
+
+
+BAD_AGES = [0, -1, 8761, 10**16, None, True, 26.0, "26"]
+
+
+@pytest.mark.parametrize("age", BAD_AGES)
+def test_one_age_check_refuses_every_out_of_bounds_value(age):
+    assert not ss.age_in_bounds(age)
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    if isinstance(age, int):
+        with pytest.raises(ss.SnapshotError):
+            ss.choose([ss.Entry("auto-2026-12-22_00-00", "d")], "auto-", ZoneInfo("UTC"), now, age)
+
+
+@pytest.mark.parametrize("age", [1, 26, 8760])
+def test_one_age_check_accepts_the_bounds(age):
+    assert ss.age_in_bounds(age)
+
+
+@pytest.mark.parametrize("age", [8761, 10**16, 0, -3])
+@pytest.mark.parametrize("snapshot_run", [False, True])
+def test_a_stored_age_out_of_bounds_projects_stale_without_up_or_exception(sqlite_engine, clock, age, snapshot_run):
+    (task,) = create_source_tasks(sqlite_engine, count=1)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, task.id)
+        t.cron, t.schedule_epoch_at = "10 2 * * *", datetime(2026, 1, 1)
+        t.source_snapshot_prefix, t.source_snapshot_max_age_hours = "auto-", age
+        s.add(t)
+        if snapshot_run:
+            s.add(Run(task_id=t.id, state=RunState.success, started_at=datetime(2026, 12, 23, 2, 10),
+                      finished_at=datetime(2026, 12, 23, 2, 40), source_snapshot="auto-2026-12-23_00-00",
+                      source_snapshot_at=datetime(2026, 12, 23, 0, 0)))
+        s.commit()
+        t = s.get(Task, task.id)
+        on = freshness.project_task(s, t, now=day(3, 0))
+        t.enabled = False
+        s.add(t)
+        s.commit()
+        off = freshness.project_task(s, t, now=day(3, 0))
+    assert on.state == freshness.STALE and on.kuma_status != "up"
+    assert (off.state, off.kuma_status) == (freshness.DISABLED, None)
+
+
+@pytest.mark.asyncio
+async def test_the_gitea_shaped_task_is_accepted_and_runs_from_the_snapshot(api_roots, sqlite_engine, remote):
+    gitea = dict(
+        remote_path="/mnt/pool0/gitea/", source_snapshot_prefix="auto-", source_snapshot_tz="America/Denver",
+        source_snapshot_max_age_hours=26, use_sudo=True, aux_args="--info=progress0",
+        archive=True, recursive=True, times=True, delete=True, preserve_xattrs=True, **OFF,
+    )
+    TaskIn(**payload(**gitea))  # the API accepts it
+    name = stamp("auto-", NOW - timedelta(hours=3), DENVER)
+    remote.put(f"{DATASET}live.txt", "live")
+    remote.snapshot(name, {"snap.txt": "snap"})
+    del gitea["remote_path"]
+    run = await execute(sqlite_engine, configure(sqlite_engine, **gitea))
+    assert run.state == RunState.success, run.error_message
+    assert run.source_snapshot == name
+    assert files(remote) == {"snap.txt": "snap"}
+    (transfer,) = transfers(remote)
+    assert transfer[-2] == f"backup@source.example:{DATASET}.zfs/snapshot/{name}/"
+    assert "--info=progress0" in transfer and "--rsync-path=sudo /usr/bin/rsync" in transfer

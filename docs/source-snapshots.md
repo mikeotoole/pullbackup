@@ -35,17 +35,22 @@ a task already stored fails before it lists or transfers anything, unless the
 task stays inside an ALLOWLIST. There is no list of forbidden options: anything
 not named here is refused.
 
-- `remote_path` ends in `/` (for example `/mnt/pool0/gitea/`), has no `/./`, and
-  does not start with `:` (rsync would read `host::path` as a daemon module).
+- `remote_path` is an absolute directory path that ends in `/` and matches
+  `^/(?:[A-Za-z0-9_.-]+/)+$` in full (for example `/mnt/pool0/gitea/`), with no
+  `.` or `..` segment. Anything else is refused, including rsync wildcards
+  (`store[1]/`, `*`, `?`), spaces, `:` and a relative path.
+- The snapshot prefix and the chosen snapshot's name match `[A-Za-z0-9_.:-]+` in
+  full (the prefix is also 1 to 64 long).
 - The maximum age is present and 1 to 8760 hours, for a stored task as well as
-  a new one.
+  a new one. The API, the run and the freshness projection share one check of it.
 - Only the structured options of the Gitea task may be on: `archive`,
   `recursive`, `times`, `delete`, `preserve_xattrs`, `use_sudo`, and a
   bandwidth limit, and `archive` or `recursive` is on (without either, rsync
   skips the snapshot's directories and copies nothing). The other rsync switches (`compress`, `quiet`,
   `preserve_permissions`, `delay_updates`) must be off. Note that a new task has
   `compress` and `delay_updates` on, so switch them off when you turn this on.
-- `exclude_patterns` is empty.
+- `exclude_patterns` is exactly the empty string (or null). A value of only
+  spaces or newlines is refused too.
 - `aux_args` is empty or made only of `--info=` tokens whose comma-separated
   words are `stats`, `progress` or `name`, each with an optional level
   (`stats0`-`stats3`, `progress0`-`progress2`, `name0`-`name2`), in lower case.
@@ -90,10 +95,17 @@ snapshot run. If there is no such run (including just after turning the setting
 on), or that snapshot is older than the maximum age, the task is `stale` and
 Uptime Kuma gets no UP, whatever the schedule says: a run that is queued,
 running, retrying or inside its grace, or a schedule that was just changed, does
-not make old data fresh. Reasons: `no_snapshot_success`, `snapshot_too_old`. A
+not make old data fresh. Reasons: `no_snapshot_success`, `snapshot_too_old`, and
+`snapshot_age_invalid` (a stored maximum age outside 1 to 8760: stale, never UP,
+no error; a disabled task is still disabled). A
 task that is already stale for another reason keeps that reason. Successful runs
 of the live folder from before the setting was turned on are still shown as
 history; they do not make the task fresh.
+
+Run history and the task's data time are two different things. The run list
+shows every run, so it can show a newer run (for example a live-folder run, or a
+run still going) than the one the task's data time comes from. The task's data
+time always comes from the snapshot of its latest successful snapshot run.
 
 Separately, a successful run pays the schedule occurrence it belongs to, as any
 success does. It does so even when its snapshot is older than that occurrence:

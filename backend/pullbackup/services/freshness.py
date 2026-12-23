@@ -195,6 +195,7 @@ def _aware(value):
 def project(
     *,
     data_max_age: Optional[timedelta] = None,
+    data_age_invalid: bool = False,
     snapshot_at: Optional[datetime] = None,
     **inputs,
 ) -> Freshness:
@@ -202,16 +203,20 @@ def project(
 
     `data_max_age` is not None only when the task's source-snapshot setting is
     on; `snapshot_at` is the snapshot time of its latest successful snapshot run.
-    Applied LAST, over every state except a disabled task: with the setting on, a
+    `data_age_invalid` is True when the setting is on but the stored maximum age
+    is outside `source_snapshot.age_in_bounds`: the task is then stale
+    (`snapshot_age_invalid`), never fresh. Applied LAST, over every state except a disabled task: with the setting on, a
     task with no such run, or whose snapshot is older than the maximum age, is
     stale (no UP), whatever the schedule says (outstanding, in grace, after a
     schedule change). A state that is already stale keeps its own reason. The
     owed occurrence, deadline and audit fields of the schedule projection stay.
     """
     result = _project(**inputs)
-    if data_max_age is None or result.state in (DISABLED, STALE):
+    if (data_max_age is None and not data_age_invalid) or result.state in (DISABLED, STALE):
         return result
-    if snapshot_at is None:
+    if data_age_invalid:
+        reason = "snapshot_age_invalid"
+    elif snapshot_at is None:
         reason = "no_snapshot_success"
     elif _aware(inputs["now"]) - _aware(snapshot_at) > data_max_age:
         reason = "snapshot_too_old"
@@ -403,6 +408,11 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         attempts=0 if row is None else (row.attempts or 0),
         wait_reason="" if row is None else (row.wait_reason or ""),
         capacity_cause=None if blocked is None else blocked.limiting_dataset,
-        data_max_age=timedelta(hours=task.source_snapshot_max_age_hours or 0) if snapshot_on else None,
+        data_max_age=(
+            timedelta(hours=task.source_snapshot_max_age_hours)
+            if snapshot_on and source_snapshot.age_in_bounds(task.source_snapshot_max_age_hours)
+            else None
+        ),
+        data_age_invalid=snapshot_on and not source_snapshot.age_in_bounds(task.source_snapshot_max_age_hours),
         snapshot_at=None if snapshot_run is None else _aware(snapshot_run.source_snapshot_at),
     )

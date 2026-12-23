@@ -47,6 +47,28 @@ MUST_BE_OFF = ("compress", "quiet", "preserve_permissions", "delay_updates")
 # case-insensitively, so an upper-case spelling is refused rather than reasoned about.
 INFO_WORD = re.compile(r"(?:stats[0-3]?|progress[0-2]?|name[0-2]?)")
 MAX_AGE_HOURS = 24 * 365
+# ONE allowlist for what reaches rsync as a path. rsync expands wildcards in a
+# remote path, so a path is refused unless every character is in the set.
+PATH_PATTERN = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+")
+NAME_PATTERN = re.compile(r"[A-Za-z0-9_.:-]+")
+
+
+def age_in_bounds(hours) -> bool:
+    """The ONE bounds check on a max age: a real int (not bool) in 1..MAX_AGE_HOURS.
+
+    The API, the runner (through `config_problem` and `choose`) and the
+    freshness projection all call this.
+    """
+    return isinstance(hours, int) and not isinstance(hours, bool) and 1 <= hours <= MAX_AGE_HOURS
+
+
+def path_ok(path) -> bool:
+    """`path` is an absolute directory path of plain names, no '.' or '..' segment."""
+    return (
+        isinstance(path, str)
+        and PATH_PATTERN.fullmatch(path) is not None
+        and not {".", ".."} & set(path.split("/"))
+    )
 
 
 class SnapshotError(Exception):
@@ -89,20 +111,22 @@ def config_problem(task) -> Optional[str]:
     """
     path = task.remote_path
     age = task.source_snapshot_max_age_hours
-    if not isinstance(age, int) or isinstance(age, bool) or not 1 <= age <= MAX_AGE_HOURS:
+    prefix = task.source_snapshot_prefix
+    if not age_in_bounds(age):
         return f"source_snapshot_max_age_hours must be 1-{MAX_AGE_HOURS} when a source snapshot is used"
-    if not path.endswith("/"):
-        return "remote_path must end in '/' when a source snapshot is used"
-    if path.startswith(":"):
-        return "remote_path must not start with ':' when a source snapshot is used"
-    if "." in path.split("/"):
-        return "remote_path must not contain '/./' when a source snapshot is used"
+    if not path_ok(path):
+        return (
+            "remote_path must be an absolute directory path ending in '/', of letters, digits, "
+            "'_', '.' and '-' only, with no '.' or '..' segment, when a source snapshot is used"
+        )
+    if not isinstance(prefix, str) or not PREFIX_PATTERN.fullmatch(prefix):
+        return "source_snapshot_prefix must be 1-64 of A-Z a-z 0-9 _ . : -"
     if not (task.archive or task.recursive):
         return "archive or recursive must be on when a source snapshot is used (a directory is otherwise skipped)"
     for name in MUST_BE_OFF:
         if getattr(task, name):
             return f"option {name} must be off when a source snapshot is used"
-    if (task.exclude_patterns or "").strip():
+    if task.exclude_patterns not in ("", None):
         return "exclude_patterns must be empty when a source snapshot is used"
     for token in (task.aux_args or "").split():
         words = token[len("--info="):].split(",") if token.startswith("--info=") else None
@@ -157,11 +181,15 @@ def parse_stamp(name: str, prefix: str, tz: ZoneInfo) -> datetime:
 
 def choose(entries: list[Entry], prefix: str, tz: ZoneInfo, now: datetime, max_age_hours: int):
     """Newest snapshot named with `prefix`, or SnapshotError. Returns (name, at UTC)."""
+    if not age_in_bounds(max_age_hours):
+        raise SnapshotError(f"the maximum age must be 1-{MAX_AGE_HOURS} hours")
     matching = [e for e in entries if e.name.startswith(prefix)]
     if not matching:
         raise SnapshotError(f"no source snapshot with prefix {prefix!r}")
     stamped = [(parse_stamp(e.name, prefix, tz), e) for e in matching]  # any bad name fails the run
     at, entry = max(stamped, key=lambda pair: pair[0])
+    if not NAME_PATTERN.fullmatch(entry.name):
+        raise SnapshotError(f"snapshot name {entry.name!r} has characters that are not allowed")
     if entry.kind != "d":
         raise SnapshotError(f"newest snapshot {entry.name} is not a directory")
     if at > now + FUTURE_TOLERANCE:
