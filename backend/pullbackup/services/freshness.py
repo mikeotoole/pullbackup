@@ -39,6 +39,7 @@ Nothing in this module reads the wall clock: callers pass `now`.
 """
 from dataclasses import dataclass
 from dataclasses import replace
+import os
 from datetime import datetime, timedelta
 from typing import Iterable, Optional
 
@@ -55,6 +56,9 @@ DELAYED = "delayed"
 STALE = "stale"
 DISABLED = "disabled"
 STATES = (FRESH, NOT_YET_DUE, DELAYED, STALE, DISABLED)
+# rsync destination contradicts the latest success (see destination_reason_for).
+DESTINATION_MISSING = "destination_missing"
+DESTINATION_UNREADABLE = "destination_unreadable"
 
 # What Kuma is told per state. `None` means "push nothing": the monitor keeps
 # whatever it last knew and its own expiry is the dead-man backstop.
@@ -197,6 +201,7 @@ def project(
     data_max_age: Optional[timedelta] = None,
     data_age_invalid: bool = False,
     snapshot_at: Optional[datetime] = None,
+    destination_reason: str = "",
     **inputs,
 ) -> Freshness:
     """The projection, with the ONE data-freshness rule of a source-snapshot task.
@@ -212,6 +217,8 @@ def project(
     owed occurrence, deadline and audit fields of the schedule projection stay.
     """
     result = _project(**inputs)
+    if destination_reason and result.state not in (DISABLED, STALE):
+        return replace(result, state=STALE, reason=destination_reason, kuma_status=KUMA_STATUS[STALE])
     if (data_max_age is None and not data_age_invalid) or result.state in (DISABLED, STALE):
         return result
     if data_age_invalid:
@@ -353,6 +360,26 @@ def success_durations(session: Session, task_id: int) -> list:
     return [(_aware(r.finished_at or r.started_at) - _aware(r.started_at)).total_seconds() for r in runs]
 
 
+def destination_reason_for(task: Task, last_success_files: Optional[int]) -> str:
+    """Why an rsync task's destination contradicts its latest success, else "".
+
+    Only the destination directory itself is looked at (first entry, no walk).
+    A source that legitimately listed nothing (0 / unknown files) never
+    contradicts an empty destination. Syncoid tasks are out of scope.
+    """
+    if task.task_type != "rsync" or not last_success_files or last_success_files <= 0:
+        return ""
+    try:
+        with os.scandir(task.local_path) as entries:
+            for _ in entries:
+                return ""
+    except (FileNotFoundError, NotADirectoryError):
+        return DESTINATION_MISSING
+    except OSError:
+        return DESTINATION_UNREADABLE
+    return DESTINATION_MISSING
+
+
 def project_task(session: Session, task: Task, now: Optional[datetime] = None) -> Freshness:
     """Read the schema and project. The only place that touches the database."""
     now = now or due._now()
@@ -364,10 +391,12 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
     ).all()
     last_success = None
     durations = []
+    last_files = None
     for index, run in enumerate(successes):
         finished = _aware(run.finished_at or run.started_at)
         durations.append((finished - _aware(run.started_at)).total_seconds())
         if index == 0:
+            last_files = run.files_transferred
             last_success = SuccessInfo(
                 run.id,
                 _aware(run.started_at),
@@ -415,4 +444,5 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         ),
         data_age_invalid=snapshot_on and not source_snapshot.age_in_bounds(task.source_snapshot_max_age_hours),
         snapshot_at=None if snapshot_run is None else _aware(snapshot_run.source_snapshot_at),
+        destination_reason=destination_reason_for(task, last_files),
     )

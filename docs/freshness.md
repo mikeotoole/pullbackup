@@ -152,6 +152,15 @@ state. An invalid stored maximum age makes an enabled task stale on its own, eve
 with a recent snapshot success; a task that is already stale keeps its existing
 reason.
 
+An rsync task is also `stale` (Kuma DOWN) when its latest successful run listed
+at least one file (`files_transferred > 0`) and its destination directory is now
+missing or empty (reason `destination_missing`), or cannot be checked because of a
+permission or I/O error (reason `destination_unreadable`). Only the destination
+directory itself is listed (first entry, no walk). A latest success that listed
+zero (or unrecorded) files never triggers it; disabled tasks stay disabled; syncoid
+tasks and partial deletion are not checked. A new successful run that listed files
+into a non-empty destination makes the task fresh again.
+
 ## What Kuma DOWN means
 
 A push monitor named `pullback: <task>` is **DOWN** when the task is `stale`:

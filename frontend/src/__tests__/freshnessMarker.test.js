@@ -97,6 +97,11 @@ describe("freshness marker", () => {
     expect(freshnessView(task({ freshness: fresh("stale", "last_attempt_failed") })).title).toContain("latest attempt failed");
   });
 
+  it("shows the destination reasons for a stale rsync task", () => {
+    expect(freshnessView(task({ freshness: fresh("stale", "destination_missing") })).title).toContain("missing or empty");
+    expect(freshnessView(task({ freshness: fresh("stale", "destination_unreadable") })).title).toContain("could not be checked");
+  });
+
   it("an unknown future state renders nothing rather than being coerced to healthy-or-broken", () => {
     expect(freshnessView(task({ freshness: fresh("bogus") }))).toBeNull();
   });

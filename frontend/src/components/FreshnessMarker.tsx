@@ -26,6 +26,8 @@ const REASONS: Record<string, string> = {
   missed: "the scheduled backup did not run",
   never_succeeded: "no successful backup yet",
   invalid_schedule: "the cron expression is invalid",
+  destination_missing: "the destination folder is missing or empty although the last backup copied files",
+  destination_unreadable: "the destination folder could not be checked (permission or I/O error)",
 };
 
 export type FreshnessView = { kind: "delayed" | "stale"; text: string; title: string };

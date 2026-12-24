@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from pullbackup.models import Run, RunState, Task, TaskDue
 from pullbackup.services import due, freshness, scheduler
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from test_due_work import (  # noqa: F401  (fixtures)
     clock, make_source, make_task, sqlite_engine,
@@ -468,3 +468,100 @@ def test_kuma_expiry_is_cadence_plus_the_largest_grace_plus_the_dst_margin():
     # daily: 24h + 2h slack + 12h allowance cap + 6h queue cap + 1h DST margin
     assert freshness.kuma_expiry_seconds("0 3 * * *") == D + 7200 + 12 * H + 6 * H + H
     assert freshness.kuma_expiry_seconds("garbage") == freshness.kuma_expiry_seconds("0 * * * *")
+
+
+# ------------------------------------------- destination presence (rsync only)
+
+
+def _dest_task(engine, tmp_path, clock, files, **kw):
+    """A fresh-by-schedule task whose latest success listed `files` files."""
+    clock.now = at(2026, 6, 2, 20)
+    tid = _task(engine, tmp_path, clock.now, **kw)
+    with Session(engine) as s:
+        t = s.get(Task, tid)
+        t.created_at = at(2026, 5, 1)
+        s.add(t)
+        s.add(Run(
+            task_id=tid, state=RunState.success, started_at=at(2026, 6, 2, 9, 0, 40),
+            finished_at=at(2026, 6, 2, 9, 10), files_transferred=files,
+        ))
+        s.commit()
+        return tid, t.local_path
+
+
+def _mk(path, *names):
+    import os
+    os.makedirs(path, exist_ok=True)
+    for n in names:
+        open(os.path.join(path, n), "w").close()
+
+
+def test_rsync_destination_missing_after_files_is_stale_and_kuma_down(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    f = _project(sqlite_engine, tid, clock.now)  # destination never created
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+    _mk(dest)  # exists but empty
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+    _mk(dest, "a.txt")
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("fresh", "covered", "up")
+
+
+def test_new_success_after_restored_content_is_fresh(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
+    _mk(dest, "back.txt")
+    _add_run(sqlite_engine, tid, RunState.success, at(2026, 6, 2, 12))
+    with Session(sqlite_engine) as s:
+        r = s.exec(select(Run).where(Run.started_at == at(2026, 6, 2, 12))).one()
+        r.files_transferred = 1
+        s.add(r)
+        s.commit()
+    assert _project(sqlite_engine, tid, clock.now).state == "fresh"
+
+
+def test_rsync_destination_that_is_a_file_is_missing(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    open(dest, "w").close()
+    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
+
+
+def test_rsync_destination_that_cannot_be_checked_is_stale_with_its_own_reason(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    _mk(dest, "a.txt")
+    import os
+
+    def boom(path):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(os, "scandir", boom)
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_unreadable", "down")
+    monkeypatch.undo()
+    assert _project(sqlite_engine, tid, clock.now).state == "fresh"
+
+
+@pytest.mark.parametrize("files", [0, None])
+def test_empty_source_success_with_empty_destination_stays_fresh(sqlite_engine, tmp_path, clock, files):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, files)
+    _mk(dest)
+    assert _project(sqlite_engine, tid, clock.now).state == "fresh"
+    assert _project(sqlite_engine, tid, clock.now).reason == "covered"
+
+
+def test_disabled_task_stays_disabled_whatever_the_destination(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5, enabled=False)
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason) == ("disabled", "disabled")
+
+
+def test_syncoid_task_destination_is_not_checked(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5, task_type="syncoid")
+    assert _project(sqlite_engine, tid, clock.now).state == "fresh"
+
+
+def test_destination_check_is_not_recursive(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    _mk(dest + "/sub/deeper")  # only an empty subdirectory: the directory itself is not empty
+    assert _project(sqlite_engine, tid, clock.now).state == "fresh"
