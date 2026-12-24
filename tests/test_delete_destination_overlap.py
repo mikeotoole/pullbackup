@@ -10,6 +10,7 @@ command locally) and checks the other destination on disk.
 """
 import asyncio
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -219,6 +220,34 @@ def test_zfs_mountpoint_reads_property_and_inherits_for_missing_dataset(
     assert runner._zfs_mountpoint(dataset) == expected
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "cannot open 'cache/docker_remote/app': permission denied",
+        "internal error: out of memory",
+        "",
+    ],
+)
+def test_zfs_mountpoint_inherits_only_when_the_dataset_does_not_exist(
+    tmp_path, monkeypatch, stderr
+):
+    """Any failure other than 'dataset does not exist' is unresolved, never inherited."""
+    bin_dir = tmp_path / "zbin"
+    bin_dir.mkdir()
+    z = bin_dir / "zfs"
+    z.write_text(
+        "#!/bin/sh\n"
+        'if [ "$6" = "cache/docker_remote/app" ]; then\n'
+        f"  echo {shlex.quote(stderr)} >&2; exit 1\n"
+        "fi\n"
+        'echo /mnt/cache/docker_remote\n'
+    )
+    z.chmod(z.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{bin_dir}:" + os.environ["PATH"])
+    with pytest.raises(runner.ZfsMountpointUnresolved):
+        runner._zfs_mountpoint("cache/docker_remote/app")
+
+
 def test_zfs_mountpoint_without_zfs_binary_or_dataset_is_unresolved(tmp_path, monkeypatch):
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -307,7 +336,8 @@ FAKE_SSH = """#!/bin/sh
 # stand-in for ssh: drop the options and the host, run the remote command here
 while [ $# -gt 0 ]; do
   case "$1" in
-    -i|-p|-o) shift 2 ;;
+    -i|-p|-o|-l|-F|-c|-m|-b|-e|-E|-J|-L|-R|-D|-W|-S|-w|-O|-Q|-B|-I) shift 2 ;;
+    -*) shift ;;
     *) break ;;
   esac
 done

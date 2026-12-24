@@ -390,7 +390,13 @@ def _zfs_mountpoint(dataset: str) -> Optional[str]:
         except (OSError, subprocess.SubprocessError) as exc:
             raise ZfsMountpointUnresolved(type(exc).__name__) from None
         if proc.returncode != 0:
-            continue
+            # Inherit from the parent only when zfs says THIS name is absent (a
+            # receive target not created yet), as capacity.zfs_probe does. Any
+            # other failure (permission, I/O) must not be papered over with an
+            # inherited value for a dataset that may exist elsewhere.
+            if f"cannot open '{name}': dataset does not exist" in proc.stderr:
+                continue
+            raise ZfsMountpointUnresolved(f"zfs get failed for {name}")
         value = proc.stdout.strip()
         if value.startswith("/"):
             rest = names[cut:]
