@@ -535,6 +535,29 @@ def test_new_success_into_a_still_empty_destination_is_stale_again(sqlite_engine
     assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
 
 
+def test_disabling_does_not_drop_the_missing_observation(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
+
+    def enable(value):
+        with Session(sqlite_engine) as s:
+            t = s.get(Task, tid)
+            t.enabled = value
+            s.add(t)
+            s.commit()
+
+    enable(False)
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason) == ("disabled", "disabled")
+    _mk(dest, "a.txt")
+    enable(True)
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+    _success(sqlite_engine, tid, at(2026, 6, 2, 12), 5)
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("fresh", "covered", "up")
+
+
 def test_a_destination_never_seen_missing_that_has_content_is_fresh(sqlite_engine, tmp_path, clock):
     tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
     _mk(dest, "a.txt")

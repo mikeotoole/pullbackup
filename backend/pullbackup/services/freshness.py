@@ -389,7 +389,11 @@ def _destination_reason(session: Session, task: Task, success_id: Optional[int],
     the success it was seen after, so restored content alone never clears it;
     only a newer success does."""
     obs = session.get(DestinationObservation, task.id)
-    eligible = task.enabled and success_id is not None and task.task_type == "rsync" and bool(listed and listed > 0)
+    eligible = success_id is not None and task.task_type == "rsync" and bool(listed and listed > 0)
+    if not task.enabled:
+        # Disabled: project() shows disabled regardless; keep the latch so
+        # re-enabling after a restore is still stale until a new success.
+        return ""
     if obs is not None and (not eligible or obs.run_id != success_id):
         session.delete(obs)
         session.commit()
