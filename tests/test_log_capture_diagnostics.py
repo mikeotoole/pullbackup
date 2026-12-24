@@ -393,6 +393,38 @@ async def test_exit_zero_clean_rsync_with_progress_and_stats_still_succeeds(
         assert due.last_success_at(s, task) is not None
 
 
+@pytest.mark.asyncio
+async def test_real_run_of_an_unchanged_archive_records_listed_files_not_zero(
+    sqlite_engine, tmp_path, clock, scripted
+):
+    """The real writer: transferred 0 (nothing changed) but 1,200 files listed."""
+    src = make_source(sqlite_engine)
+    task = make_task(sqlite_engine, tmp_path, src, 0, clock.now)
+    scripted(
+        out=b"Number of files: 1,234 (reg: 1,200, dir: 34)\nNumber of regular files transferred: 0\n"
+        b"Total transferred file size: 0 bytes\n",
+        code=0,
+    )
+    await scheduler._execute(task)
+    await drain()
+    run = last_run(sqlite_engine, task)
+    assert run.state == RunState.success
+    assert (run.files_transferred, run.files_listed) == (0, 1200)
+    with Session(sqlite_engine) as s:  # and the destination (never created) now contradicts it
+        f = freshness.project_task(s, s.get(Task, task), now=clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+
+
+@pytest.mark.asyncio
+async def test_syncoid_run_records_no_listed_count(sqlite_engine, tmp_path, clock, scripted):
+    src = make_source(sqlite_engine)
+    task = make_task(sqlite_engine, tmp_path, src, 0, clock.now, task_type="syncoid")
+    scripted(out=b"Number of files: 9 (reg: 9)\n", code=0)
+    await scheduler._execute(task)
+    await drain()
+    assert last_run(sqlite_engine, task).files_listed is None
+
+
 # ---- capture/log failures fail closed --------------------------------------
 
 

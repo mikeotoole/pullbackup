@@ -45,7 +45,7 @@ from typing import Iterable, Optional
 
 from sqlmodel import Session, select
 
-from ..models import Run, RunState, Task, TaskDue
+from ..models import DestinationObservation, Run, RunState, Task, TaskDue
 from . import cadence, capacity, due, source_snapshot
 
 # States of the projection.
@@ -217,7 +217,9 @@ def project(
     owed occurrence, deadline and audit fields of the schedule projection stay.
     """
     result = _project(**inputs)
-    if destination_reason and result.state not in (DISABLED, STALE):
+    if destination_reason and result.state != DISABLED:
+        # Precedence over a schedule reason: the destination is the root cause
+        # the operator can act on; Kuma is down either way.
         return replace(result, state=STALE, reason=destination_reason, kuma_status=KUMA_STATUS[STALE])
     if (data_max_age is None and not data_age_invalid) or result.state in (DISABLED, STALE):
         return result
@@ -361,11 +363,13 @@ def success_durations(session: Session, task_id: int) -> list:
 
 
 def destination_reason_for(task: Task, last_success_files: Optional[int]) -> str:
-    """Why an rsync task's destination contradicts its latest success, else "".
+    """Why an rsync task's destination contradicts its latest success NOW, else "".
 
-    Only the destination directory itself is looked at (first entry, no walk).
-    A source that legitimately listed nothing (0 / unknown files) never
-    contradicts an empty destination. Syncoid tasks are out of scope.
+    `last_success_files` is the latest success's LISTED count (Run.files_listed,
+    rsync "Number of files:", not the transferred count: an unchanged
+    incremental run transfers 0). Only the destination directory itself is
+    looked at (first entry, no walk). A source that legitimately listed nothing
+    (0 / unknown) never contradicts an empty destination. Syncoid is out of scope.
     """
     if task.task_type != "rsync" or not last_success_files or last_success_files <= 0:
         return ""
@@ -378,6 +382,27 @@ def destination_reason_for(task: Task, last_success_files: Optional[int]) -> str
     except OSError:
         return DESTINATION_UNREADABLE
     return DESTINATION_MISSING
+
+
+def _destination_reason(session: Session, task: Task, success_id: Optional[int], listed: Optional[int]) -> str:
+    """destination_reason_for plus memory: a missing/empty observation sticks to
+    the success it was seen after, so restored content alone never clears it;
+    only a newer success does."""
+    obs = session.get(DestinationObservation, task.id)
+    eligible = task.enabled and success_id is not None and task.task_type == "rsync" and bool(listed and listed > 0)
+    if obs is not None and (not eligible or obs.run_id != success_id):
+        session.delete(obs)
+        session.commit()
+        obs = None
+    if not eligible:
+        return ""
+    if obs is not None:
+        return obs.reason
+    reason = destination_reason_for(task, listed)
+    if reason == DESTINATION_MISSING:
+        session.add(DestinationObservation(task_id=task.id, run_id=success_id, reason=reason))
+        session.commit()
+    return reason
 
 
 def project_task(session: Session, task: Task, now: Optional[datetime] = None) -> Freshness:
@@ -396,7 +421,7 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         finished = _aware(run.finished_at or run.started_at)
         durations.append((finished - _aware(run.started_at)).total_seconds())
         if index == 0:
-            last_files = run.files_transferred
+            last_files = run.files_listed
             last_success = SuccessInfo(
                 run.id,
                 _aware(run.started_at),
@@ -444,5 +469,7 @@ def project_task(session: Session, task: Task, now: Optional[datetime] = None) -
         ),
         data_age_invalid=snapshot_on and not source_snapshot.age_in_bounds(task.source_snapshot_max_age_hours),
         snapshot_at=None if snapshot_run is None else _aware(snapshot_run.source_snapshot_at),
-        destination_reason=destination_reason_for(task, last_files),
+        destination_reason=_destination_reason(
+            session, task, None if last_success is None else last_success.run_id, last_files
+        ),
     )

@@ -121,6 +121,10 @@ class Run(SQLModel, table=True):
     exit_code: Optional[int] = None
     bytes_transferred: Optional[int] = None
     files_transferred: Optional[int] = None
+    # rsync "Number of files:" = entries the source LISTED (an unchanged
+    # incremental run transfers 0 but still lists everything). None = unknown
+    # (legacy rows, syncoid, unparsable log).
+    files_listed: Optional[int] = None
     error_message: str = ""
     log_filename: str = ""  # relative to settings.log_dir
     # Honest coverage of a FAILED rsync attempt (services/rsync_coverage.py).
@@ -217,3 +221,14 @@ class LowSpaceState(SQLModel, table=True):
     floor_bytes: int = 0
     since: datetime
     checked_at: datetime
+
+
+class DestinationObservation(SQLModel, table=True):
+    """An rsync destination seen missing/empty after success `run_id` (services/freshness.py).
+
+    One row per task. While the latest success is still `run_id` the task stays
+    stale even if content reappears; only a NEWER success clears it."""
+
+    task_id: int = Field(primary_key=True)
+    run_id: int
+    reason: str = ""

@@ -58,6 +58,7 @@ def _ensure_columns() -> None:
             ("diagnostic", "VARCHAR NOT NULL DEFAULT ''"),
             ("source_snapshot", "VARCHAR NOT NULL DEFAULT ''"),
             ("source_snapshot_at", "DATETIME"),
+            ("files_listed", "INTEGER"),
         ],
     }
     with engine.connect() as conn:

@@ -483,7 +483,7 @@ def _dest_task(engine, tmp_path, clock, files, **kw):
         s.add(t)
         s.add(Run(
             task_id=tid, state=RunState.success, started_at=at(2026, 6, 2, 9, 0, 40),
-            finished_at=at(2026, 6, 2, 9, 10), files_transferred=files,
+            finished_at=at(2026, 6, 2, 9, 10), files_listed=files, files_transferred=0,
         ))
         s.commit()
         return tid, t.local_path
@@ -496,6 +496,18 @@ def _mk(path, *names):
         open(os.path.join(path, n), "w").close()
 
 
+def _success(engine, tid, started, listed):
+    with Session(engine) as s:
+        run = Run(
+            task_id=tid, state=RunState.success, started_at=started,
+            finished_at=started + timedelta(minutes=10), files_listed=listed, files_transferred=0,
+        )
+        s.add(run)
+        s.commit()
+        s.refresh(run)
+        return run.id
+
+
 def test_rsync_destination_missing_after_files_is_stale_and_kuma_down(sqlite_engine, tmp_path, clock):
     tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
     f = _project(sqlite_engine, tid, clock.now)  # destination never created
@@ -503,22 +515,73 @@ def test_rsync_destination_missing_after_files_is_stale_and_kuma_down(sqlite_eng
     _mk(dest)  # exists but empty
     f = _project(sqlite_engine, tid, clock.now)
     assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+
+
+def test_restored_content_alone_does_not_clear_it_only_a_new_success_does(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
+    _mk(dest, "a.txt")  # content reappears, no new success
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+    _success(sqlite_engine, tid, at(2026, 6, 2, 12), 5)  # a NEW success
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("fresh", "covered", "up")
+
+
+def test_new_success_into_a_still_empty_destination_is_stale_again(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
+    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
+    _success(sqlite_engine, tid, at(2026, 6, 2, 12), 5)
+    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
+
+
+def test_a_destination_never_seen_missing_that_has_content_is_fresh(sqlite_engine, tmp_path, clock):
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
     _mk(dest, "a.txt")
     f = _project(sqlite_engine, tid, clock.now)
     assert (f.state, f.reason, f.kuma_status) == ("fresh", "covered", "up")
 
 
-def test_new_success_after_restored_content_is_fresh(sqlite_engine, tmp_path, clock):
+def test_destination_reason_wins_over_a_stale_schedule_reason(sqlite_engine, tmp_path, clock):
     tid, dest = _dest_task(sqlite_engine, tmp_path, clock, 5)
-    assert _project(sqlite_engine, tid, clock.now).reason == "destination_missing"
-    _mk(dest, "back.txt")
-    _add_run(sqlite_engine, tid, RunState.success, at(2026, 6, 2, 12))
-    with Session(sqlite_engine) as s:
-        r = s.exec(select(Run).where(Run.started_at == at(2026, 6, 2, 12))).one()
-        r.files_transferred = 1
-        s.add(r)
-        s.commit()
-    assert _project(sqlite_engine, tid, clock.now).state == "fresh"
+    clock.now = at(2026, 6, 9, 20)  # a week of missed 03:00 occurrences
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
+
+
+_LOG = (
+    "sending incremental file list\n\nNumber of files: {listed} (reg: {reg}, dir: {dirs})\n"
+    "Number of created files: 0\nNumber of regular files transferred: 0\n"
+    "Total transferred file size: 0 bytes\n"
+)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (_LOG.format(listed="1,234", reg="1,200", dirs="34"), 1200),
+        (_LOG.format(listed="1", reg="0", dirs="1"), 0),  # empty source: just the root dir
+        ("Number of files: 7\nNumber of regular files transferred: 0\n", 7),  # no breakdown
+        ("Number of files: 3 (reg: 1, dir: 1, link: 1)\n", 2),
+        ("no statistics here\n", None),
+        ("", None),
+    ],
+)
+def test_runner_records_the_listed_count_not_the_transferred_count(text, expected):
+    from pullbackup.services import runner
+    assert runner._parse_listed(text) == expected
+
+
+def test_unchanged_incremental_run_record_still_catches_a_deleted_destination(sqlite_engine, tmp_path, clock):
+    """Real parser output on a no-change log: transferred 0, listed > 0."""
+    from pullbackup.services import runner
+    log = _LOG.format(listed="1,234", reg="1,200", dirs="34")
+    transferred, _ = runner._parse_stats(log)
+    listed = runner._parse_listed(log)
+    assert (transferred, listed) == (0, 1200)
+    tid, dest = _dest_task(sqlite_engine, tmp_path, clock, listed)
+    f = _project(sqlite_engine, tid, clock.now)
+    assert (f.state, f.reason, f.kuma_status) == ("stale", "destination_missing", "down")
 
 
 def test_rsync_destination_that_is_a_file_is_missing(sqlite_engine, tmp_path, clock):

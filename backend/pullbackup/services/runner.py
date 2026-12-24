@@ -881,6 +881,26 @@ def _parse_syncoid_bytes(log_text: str) -> Optional[int]:
     return total
 
 
+_STATS_LISTED = re.compile(r"^Number of files:\s+([\d,]+)(?: \(([^)\n]*)\))?", re.M)
+
+
+def _parse_listed(log_text: str) -> Optional[int]:
+    """Non-directory entries rsync listed ('Number of files:'), even when none transferred.
+
+    rsync counts the root directory itself, so an empty source reports
+    'Number of files: 1 (dir: 1)'; with the '(reg: .., dir: ..)' breakdown the
+    directories are left out. Without a breakdown (old rsync) the total is used.
+    """
+    m = _STATS_LISTED.search(log_text)
+    if not m:
+        return None
+    total = int(m.group(1).replace(",", ""))
+    if not m.group(2):
+        return total
+    dirs = sum(int(n.replace(",", "")) for n in re.findall(r"\bdir:\s*([\d,]*\d)", m.group(2)))
+    return max(total - dirs, 0)
+
+
 def _parse_stats(log_text: str) -> tuple[Optional[int], Optional[int]]:
     files = bytes_ = None
     m = _STATS_FILES.search(log_text)
@@ -1384,10 +1404,11 @@ async def _execute_run(run_id: int) -> int:
         stats_error = False
         try:
             files, bytes_ = _parse_stats(log_text := log_path.read_text(errors="replace"))
+            listed = _parse_listed(log_text) if task.task_type == "rsync" else None
             if task.task_type == "syncoid" and bytes_ is None:
                 bytes_ = _parse_syncoid_bytes(log_text)
         except (OSError, ValueError):
-            files = bytes_ = None
+            files = bytes_ = listed = None
             stats_error = True
 
         qualification = None
@@ -1490,6 +1511,7 @@ async def _execute_run(run_id: int) -> int:
             run.exit_code = exit_code
             run.bytes_transferred = bytes_
             run.files_transferred = files
+            run.files_listed = listed
             run.state = RunState.success if verified_complete else RunState.failed
             if cancellation is not None:
                 # An OPERATOR cancellation gets its own terminal state, because
