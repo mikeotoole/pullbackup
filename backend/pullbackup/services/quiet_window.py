@@ -105,3 +105,30 @@ def window_end(now: datetime, spec: Optional[str] = None) -> Optional[datetime]:
             if starts[fold] <= now < ends[fold] and (best is None or ends[fold] > best):
                 best = ends[fold]
     return best
+
+
+def crossing_hold_end(now: datetime, duration: Optional[float], spec: Optional[str] = None) -> Optional[datetime]:
+    """When to hold an automatic start OUTSIDE the window because it cannot finish first.
+
+    `duration` is the task's last successful run duration in seconds. Returns the
+    end (UTC) of the next window when a start at `now` would run into that
+    window's start, else None. None too (start as now) when the window is off,
+    `now` is inside it (the window hold owns that), there is no usable history,
+    or the task is longer than the whole free period between two windows: it
+    could never fit, so holding it would only starve it.
+    """
+    if duration is None or duration <= 0:
+        return None
+    if window_end(now, spec) is not None:
+        return None
+    nxt = holding_window(now, spec)
+    if nxt is None:
+        return None
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if now + timedelta(seconds=duration) <= nxt[0]:
+        return None
+    after = holding_window(nxt[1], spec)
+    if after is None or duration > (after[0] - nxt[1]).total_seconds():
+        return None
+    return nxt[1]

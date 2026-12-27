@@ -77,6 +77,17 @@ def _dest_key(task: Task):
     return runner._destination_key(task)
 
 
+def _crosses_next_window(session, task, now) -> bool:
+    """True when an automatic start now would run into the next quiet window.
+
+    Judged from the task's last successful run duration (no history: False).
+    """
+    if not quiet_window.longest_seconds():
+        return False
+    last = freshness.success_durations(session, task.id)[:1]
+    return quiet_window.crossing_hold_end(now, last[0] if last else None) is not None
+
+
 def _freeze_queue_allowance(session, row, task, reason, active_ids, dests_by_task) -> None:
     """Freeze ONE finite freshness allowance for this occurrence (see freshness.py).
 
@@ -191,8 +202,11 @@ async def dispatch_due() -> list[int]:
                 source = session.get(Source, task.source_id) if task else None
                 if task is None or source is None:
                     continue
-                if quiet_until is not None:
-                    # Quiet window: an automatic start is HELD, not refused. The
+                if quiet_until is not None or _crosses_next_window(session, task, now):
+                    # Quiet window: an automatic start is HELD, not refused. A
+                    # start outside it is held too when the task's last
+                    # successful duration says it would run into the next
+                    # window. The
                     # row stays debt (same due_at, no attempt spent, no scope
                     # claimed: nothing in it can start) and is re-examined by
                     # every pass, so it starts once the window has ended.
@@ -256,7 +270,10 @@ async def dispatch_due() -> list[int]:
                 # each), so the pass-start sample can be stale: the window may
                 # have opened meanwhile. Re-evaluate at the moment of creating
                 # the run; a row held here spent nothing and claims no scope.
-                if reason is None and quiet_window.window_end(due._now()) is not None:
+                if reason is None and (
+                    quiet_window.window_end(due._now()) is not None
+                    or _crosses_next_window(session, task, due._now())
+                ):
                     if row.wait_reason != quiet_window.WAIT_REASON:
                         row.wait_reason = quiet_window.WAIT_REASON
                         row.updated_at = now

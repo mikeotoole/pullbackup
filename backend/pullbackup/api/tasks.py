@@ -341,6 +341,12 @@ def _due_fields(session: Session, t: Task) -> dict:
         # Live, not stored: None as soon as the window is over or switched off,
         # even before the pump has cleared the stored reason.
         out["quiet_window_until"] = quiet_window_svc.window_end(due._now())
+        if out["quiet_window_until"] is None:
+            # Held outside the window because the last copy would not finish before it.
+            last = freshness.success_durations(session, t.id)[:1]
+            out["quiet_window_until"] = quiet_window_svc.crossing_hold_end(
+                due._now(), last[0] if last else None
+            )
     return out
 
 
