@@ -46,7 +46,7 @@ from typing import Iterable, Optional
 from sqlmodel import Session, select
 
 from ..models import DestinationObservation, Run, RunState, Task, TaskDue
-from . import cadence, capacity, due, source_snapshot
+from . import cadence, capacity, due, quiet_window, source_snapshot
 
 # States of the projection.
 CAPACITY_REASON = capacity.WAIT_REASON  # "destination_capacity"
@@ -189,7 +189,11 @@ def kuma_expiry_seconds(cron: str) -> int:
     longer than the last one, or a 25-hour day, expired the monitor.
     """
     gap = cadence.cadence_seconds(cron)
-    return int(gap + _slack(gap) + gap / 2 + queue_allowance_cap(gap) + KUMA_DST_MARGIN_SECONDS)
+    # A quiet window silences pushes for its whole length (+ DST margin) on top.
+    return int(
+        gap + _slack(gap) + gap / 2 + queue_allowance_cap(gap) + KUMA_DST_MARGIN_SECONDS
+        + quiet_window.longest_seconds()
+    )
 
 
 def _aware(value):
@@ -316,6 +320,28 @@ def _project(
         default="never_succeeded" if last_success is None else "missed",
         due_coverage=due_coverage, wait_reason=wait_reason,
     )
+    # Planned hold (quiet window). An owed occurrence the window holds is not
+    # late until the window end plus the task's ordinary grace, while it waits
+    # (DUE) and while it runs (DISPATCHED / active run). Excused ONLY when: a
+    # DUE row exists (the dispatcher wrote it), the task has succeeded before,
+    # no attempt for it failed, it is not capacity-blocked, and it was not
+    # already stale when the window opened (normal deadline after the window
+    # start, first due before the window end). A missing row ('missed'),
+    # failed/retry/exhausted/blocked, never-succeeded keep the normal deadline.
+    if (
+        last_success is not None
+        and due_status in (due.DUE, due.DISPATCHED)
+        and not attempts
+        and reason in (DUE_STATUS_REASON[due.DUE], DUE_STATUS_REASON[due.DISPATCHED])
+        and not (
+            latest_attempt is not None
+            and latest_attempt[0] in ATTEMPT_REASON
+            and _aware(latest_attempt[1]) >= first - due.TICK_EARLY_TOLERANCE  # type: ignore[operator]
+        )
+    ):
+        held = quiet_window.holding_window(first)
+        if held is not None and held[1] > first and deadline > held[0]:
+            deadline = max(deadline, held[1] + timedelta(seconds=grace_seconds(gap, success_durations)))
     # The common cause is shown only while the reason IS the capacity block.
     cause = capacity_cause if reason == CAPACITY_REASON else None
     if now <= deadline:

@@ -41,6 +41,42 @@ def _instants(day: date, minute: int, tz) -> tuple[datetime, datetime]:
     return (first, second) if exists else (first, first)
 
 
+def longest_seconds(spec: Optional[str] = None) -> int:
+    """Longest a window can hold, in seconds (nominal length + one DST hour); 0 when off."""
+    parsed = parse_quiet_window(settings.quiet_window if spec is None else spec)
+    if parsed is None:
+        return 0
+    start, end = parsed
+    return ((end - start) % 1440) * 60 + 3600
+
+
+def holding_window(instant: datetime, spec: Optional[str] = None) -> Optional[tuple[datetime, datetime]]:
+    """(start, end) UTC of the earliest window that ends after `instant`, or None if off.
+
+    The window an occurrence owed at `instant` waits for: the one open at that
+    instant, else the next one to open.
+    """
+    parsed = parse_quiet_window(settings.quiet_window if spec is None else spec)
+    if parsed is None:
+        return None
+    start, end = parsed
+    tz = settings.tzinfo
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    instant = instant.astimezone(timezone.utc)
+    today = instant.astimezone(tz).date()
+    wraps = end < start
+    best: Optional[tuple[datetime, datetime]] = None
+    for offset in (-1, 0, 1, 2):
+        day = today + timedelta(days=offset)
+        starts = _instants(day, start, tz)
+        ends = _instants(day + timedelta(days=1 if wraps else 0), end, tz)
+        for fold in (0, 1):
+            if ends[fold] > instant and starts[fold] < ends[fold] and (best is None or ends[fold] < best[1]):
+                best = (starts[fold], ends[fold])
+    return best
+
+
 def window_end(now: datetime, spec: Optional[str] = None) -> Optional[datetime]:
     """When the quiet window containing `now` ends (UTC), or None if `now` is outside / off."""
     parsed = parse_quiet_window(settings.quiet_window if spec is None else spec)

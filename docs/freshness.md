@@ -183,8 +183,12 @@ that, independently), and *not* "the latest attempt failed". To tell them apart:
 5. A single failed attempt inside grace is `delayed`, not DOWN.
 
 The monitor's own expiry (`freshness.kuma_expiry_seconds`: cadence + the largest
-grace + 1 h) is only a dead-man backstop for a Pullbackup process that is gone.
-It is intentionally longer than the old cadence-length expiry.
+grace + 1 h, plus the quiet window's longest hold, nominal length + 1 h, when
+`PULLBACKUP_QUIET_WINDOW` is set; see `docs/quiet-window.md`) is only a dead-man backstop for a Pullbackup process that is gone.
+It is intentionally longer than the old cadence-length expiry. The window term is
+added to EVERY monitor, including tasks that never meet the window, so with
+`01:00-09:00` an hourly task's backstop for a dead process is about 12 h, not 3 h
+(accepted trade-off: the push monitor cannot tell a silenced push from a dead process).
 
 Nothing pushes an unconditional `up`. A sweep every 5 minutes (a scheduler job
 separate from the liveness heartbeat) re-asserts only what the projection says,
@@ -195,7 +199,10 @@ and error text is the exception class or HTTP status only (never the push URL).
 
 ## Reconciling existing monitors
 
-Existing monitors still have a cadence-length expiry. `python -m
+Existing monitors still have the expiry they were created with (a cadence-length
+one, or the one before a quiet window was set). The expiry is only written on
+monitor creation, a cron or enabled edit, owed ops, or this tool; changing the
+code or `PULLBACKUP_QUIET_WINDOW` alone never rewrites it. `python -m
 pullbackup.tools.kuma_reconcile` is a dry run (read-only `getMonitor`); with
 `--apply` it sets only `interval`, three bounded tries per monitor, reports any
 failure and exits non-zero. It never pauses/resumes, creates or deletes a

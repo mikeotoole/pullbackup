@@ -64,10 +64,34 @@ not an error.
 
 ## Health
 
-Waiting for the window is not a fault by itself. The freshness deadline is the
-ordinary one (first owed occurrence plus its grace), unchanged by the window: a
-held task reports `delayed` until that deadline and `stale` after it, exactly as
-if it had not been started for any other reason. The window does not extend the
-deadline, so choose hours that fit the task cadence and grace.
+Waiting for the window is not a fault by itself. For an occurrence the window
+holds (the owed occurrence falls inside the window, OR its ordinary freshness
+deadline falls inside the window, i.e. it came just before the window and is
+still waiting when it opens), the freshness deadline is
+no earlier than the **window end plus that task's ordinary grace** (and its
+bounded queue allowance, if it has one): a held task
+reports `delayed` through the whole window, and after the window the ordinary
+grace runs from its end (stale if it still has not succeeded). The Kuma push
+monitor's expiry interval is lengthened by the longest the window can hold
+(nominal length plus one DST hour), so silenced pushes never expire it.
 
-Tests: `tests/test_quiet_window.py`, `frontend/src/__tests__/quietWindow.test.js`.
+**Existing Kuma monitors keep their old interval until it is rewritten.** The
+interval is applied only on monitor creation, a cron or enabled edit, owed ops,
+or `kuma_reconcile --apply`; deploying this code or changing
+`PULLBACKUP_QUIET_WINDOW` triggers none of them. After deploying, and whenever
+the window setting changes, bring existing monitors to the new expiry with
+`python -m pullbackup.tools.kuma_reconcile --apply` (dry run without `--apply`).
+That is a separately approved operational step; until it runs, a monitor with the
+old expiry can go DOWN during the silence. The longer expiry is added to every
+monitor, so a dead process is noticed later (see `docs/freshness.md`).
+
+Only the planned hold is excused. These stay `stale` (Kuma DOWN) during the
+window: a task already past its deadline before the window opened (neither its
+owed occurrence nor its deadline is inside the window), one that never succeeded, one with a failed
+attempt (retrying, exhausted, blocked, last attempt failed or cancelled), a
+capacity block, or another stale reason (destination missing, source snapshot
+too old / missing / invalid age). `last_success_at` is never refreshed by a
+hold. Empty setting: the deadline and the expiry are unchanged.
+
+Tests: `tests/test_quiet_window.py`, `tests/test_quiet_window_health.py`,
+`frontend/src/__tests__/quietWindow.test.js`.

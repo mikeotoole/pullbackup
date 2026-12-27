@@ -432,8 +432,8 @@ async def test_the_task_api_says_it_is_waiting_for_the_window_and_until_when(
 async def test_waiting_for_the_window_alone_is_not_unhealthy_before_the_normal_limit(
     sqlite_engine, tmp_path, window, transfer
 ):
-    """The deadline is the ordinary one (first occurrence + grace): a held task is
-    DELAYED up to it and STALE after it, exactly as a task not held at all."""
+    """The hold moves the deadline to window end + ordinary grace (N-175 follow-up):
+    a held task is DELAYED up to it and STALE after it."""
     window.now = z(2026, 11, 2, 0, 30, 0)
     task = make(
         sqlite_engine, tmp_path, "rsync", window, cron="0 1 * * *",
@@ -455,9 +455,54 @@ async def test_waiting_for_the_window_alone_is_not_unhealthy_before_the_normal_l
     assert held.state == freshness.DELAYED
     assert held.kuma_status == freshness.KUMA_STATUS[freshness.DELAYED]
     assert held.deadline_at > window.now
-    # The ordinary limit still applies: past the normal deadline the task is stale.
+    assert held.deadline_at == z(2026, 11, 2, 8, 0) + timedelta(seconds=freshness.grace_seconds(24 * 3600, (600,)))
+    # Past the held deadline the task is stale.
     late_at = held.deadline_at + timedelta(seconds=1)
     with Session(sqlite_engine) as s:
         late = freshness.project_task(s, s.get(Task, task), late_at)
     assert late.state == freshness.STALE
     assert late.deadline_at == held.deadline_at
+
+
+@pytest.mark.asyncio
+async def test_a_run_started_after_the_window_keeps_the_held_deadline_while_it_runs(
+    sqlite_engine, tmp_path, window, transfer
+):
+    """Rows the real dispatcher writes: held ('due' + quiet_window), then
+    'dispatched' with an active run after the window. Delayed until window end +
+    grace while running, stale after; success then renews last_success_at."""
+    window.now = z(2026, 11, 2, 0, 30, 0)
+    task = make(
+        sqlite_engine, tmp_path, "rsync", window, cron="0 1 * * *",
+        schedule_baseline_at=z(2026, 11, 1, 12, 0),
+    )
+    with Session(sqlite_engine) as s:
+        s.add(Run(
+            task_id=task, state=RunState.success, log_filename="old.log",
+            started_at=z(2026, 11, 1, 1, 0), finished_at=z(2026, 11, 1, 1, 10),
+        ))
+        s.commit()
+    window.now = z(2026, 11, 2, 1, 0, 20)
+    await scheduler._execute(task)
+    assert debt(sqlite_engine, task).wait_reason == quiet_window.WAIT_REASON
+
+    window.now = z(2026, 11, 2, 8, 0, 5)  # the window (01:00-08:00) is over
+    await dispatcher.dispatch_due()
+    await until(lambda: transfer.started() == 1)
+    row = debt(sqlite_engine, task)
+    assert (row.status, row.wait_reason) == (due.DISPATCHED, None)
+    grace = timedelta(seconds=freshness.grace_seconds(24 * 3600, (600,)))
+    end = z(2026, 11, 2, 8, 0)
+    for now in (z(2026, 11, 2, 8, 1), z(2026, 11, 2, 8, 10)):
+        with Session(sqlite_engine) as s:
+            running = freshness.project_task(s, s.get(Task, task), now)
+        assert (running.state, running.reason) == (freshness.DELAYED, "running")
+        assert running.deadline_at == end + grace
+        assert running.last_success_at == z(2026, 11, 1, 1, 10)
+    with Session(sqlite_engine) as s:
+        late = freshness.project_task(s, s.get(Task, task), end + grace + timedelta(seconds=1))
+    assert (late.state, late.reason, late.kuma_status) == (freshness.STALE, "running", "down")
+    assert late.last_success_at == z(2026, 11, 1, 1, 10)
+
+    transfer.release()
+    await drain()
