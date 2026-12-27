@@ -252,6 +252,17 @@ async def dispatch_due() -> list[int]:
                         session.add(row)
                     continue
 
+                # Admission above may have awaited (a zfs probe, up to ~11 s
+                # each), so the pass-start sample can be stale: the window may
+                # have opened meanwhile. Re-evaluate at the moment of creating
+                # the run; a row held here spent nothing and claims no scope.
+                if reason is None and quiet_window.window_end(due._now()) is not None:
+                    if row.wait_reason != quiet_window.WAIT_REASON:
+                        row.wait_reason = quiet_window.WAIT_REASON
+                        row.updated_at = now
+                        session.add(row)
+                    continue
+
                 run = runner._new_pending_run(session, task)
                 row.status, row.run_id, row.wait_reason = due.DISPATCHED, run.id, None
                 row.retry_at, row.updated_at = None, now

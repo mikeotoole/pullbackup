@@ -36,6 +36,8 @@ from . import capacity, due, freshness, run_diagnostics
 MAX_OWNERS = 5
 
 # due.wait_reason values the dispatcher writes, and the blocker kind each means.
+# (It also writes "quiet_window", deliberately NOT a blocker kind: a task held
+# for the quiet window is waiting on the clock, not on another run.)
 KIND_FOR_REASON = {
     "source_busy": "active_run",
     "destination_busy": "active_run",

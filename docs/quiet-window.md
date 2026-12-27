@@ -21,7 +21,9 @@ a daily stretch of the day in which Pullback **starts no copy**.
 Every **automatic** start of every task type (rsync and syncoid): a scheduled
 occurrence, a retry, catch-up after a restart, and work already queued behind a
 busy source or the concurrency limit. They all pass through the dispatcher, which
-checks the window once per pass.
+checks the window when a pass begins and again immediately before it creates each
+run (admission can take seconds, so a pass that began just before the window
+opens still holds the rows it had not yet started).
 
 A held task keeps its debt untouched:
 
@@ -31,8 +33,8 @@ A held task keeps its debt untouched:
   task, so the task runs **once** after the window;
 * after the window ends it starts under the usual limits (global concurrency,
   one run per source, destination exclusion, destination capacity). The
-  dispatcher re-examines the queue at least every 15 seconds, so that is within
-  one pump interval of the end.
+  dispatcher re-examines the queue within one pump interval (15 seconds) of the
+  end, and starts the task then if those limits allow.
 
 Not affected:
 
@@ -47,7 +49,10 @@ The window is turned into UTC instants from the local wall times, so a DST day
 is as long as the clock says: `01:00-08:00` is 6 hours on a spring-forward day
 and 8 hours on a fall-back day. An end that does not exist (the skipped hour)
 lands on the instant after the gap. A window inside a repeated hour
-(`01:00-01:30` on fall-back day) opens in each repetition.
+(`01:00-01:30` on fall-back day) opens in each repetition. When the END falls
+inside the repeated hour (`00:00-01:30` on fall-back day) the window runs from
+the start to the second `01:30`, so it stays closed-to-copies continuously,
+including the first repetition's `01:30-02:00` wall times.
 
 ## Seeing it
 

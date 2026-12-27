@@ -302,6 +302,75 @@ async def test_a_wrapping_window_holds_after_midnight(sqlite_engine, tmp_path, w
     assert len(runs_for(sqlite_engine, task)) == 1
 
 
+def _admit_that_crosses_into_the_window(monkeypatch, clock):
+    """The first admission takes long enough for the window to open mid-pass."""
+    from pullbackup.services import capacity
+
+    real = capacity.admit
+    calls = []
+
+    async def slow_admit(session, task, now):
+        calls.append(task.id)
+        if len(calls) == 1:
+            clock.now = z(2026, 11, 2, 1, 0, 1)
+        return await real(session, task, now)
+
+    monkeypatch.setattr(capacity, "admit", slow_admit)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_syncoid_start_whose_admission_crosses_into_the_window_is_held(
+    sqlite_engine, tmp_path, window, transfer, monkeypatch
+):
+    window.now = z(2026, 11, 2, 0, 59, 59)
+    task = make(sqlite_engine, tmp_path, "syncoid", window)
+    calls = _admit_that_crosses_into_the_window(monkeypatch, window)
+    await scheduler._execute(task)
+    await dispatcher.dispatch_due()
+
+    assert calls  # the pass really went through the slow admission
+    assert runs_for(sqlite_engine, task) == []
+    assert transfer.started() == 0
+    row = debt(sqlite_engine, task)
+    assert (row.status, row.attempts, row.wait_reason) == (due.DUE, 0, quiet_window.WAIT_REASON)
+
+    window.now = z(2026, 11, 2, 8, 0, 5)
+    transfer.release()
+    await dispatcher.dispatch_due()
+    await drain()
+    assert len(runs_for(sqlite_engine, task)) == 1
+    assert transfer.started() == 1
+
+
+@pytest.mark.asyncio
+async def test_an_rsync_row_after_a_slow_syncoid_admission_is_held_too(
+    sqlite_engine, tmp_path, window, transfer, monkeypatch
+):
+    window.now = z(2026, 11, 2, 0, 59, 59)
+    slow = make(sqlite_engine, tmp_path, "syncoid", window, index=0)
+    later = make(sqlite_engine, tmp_path, "rsync", window, index=1)
+    calls = _admit_that_crosses_into_the_window(monkeypatch, window)
+    await scheduler._execute(slow)
+    await scheduler._execute(later)
+    await dispatcher.dispatch_due()
+
+    assert calls
+    for task in (slow, later):
+        assert runs_for(sqlite_engine, task) == []
+        row = debt(sqlite_engine, task)
+        assert (row.status, row.attempts, row.wait_reason) == (due.DUE, 0, quiet_window.WAIT_REASON)
+    assert transfer.started() == 0
+
+    window.now = z(2026, 11, 2, 8, 0, 5)
+    transfer.release()
+    await dispatcher.dispatch_due()
+    await drain()
+    await dispatcher.dispatch_due()
+    await drain()
+    assert [len(runs_for(sqlite_engine, t)) for t in (slow, later)] == [1, 1]
+
+
 @pytest.mark.asyncio
 async def test_a_run_already_in_progress_when_the_window_opens_is_left_alone(
     sqlite_engine, tmp_path, window, transfer
