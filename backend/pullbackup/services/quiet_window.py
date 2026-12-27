@@ -18,6 +18,14 @@ Instants, not wall times: a window is evaluated as UTC intervals built from the
 local wall times, so a DST change shortens or lengthens it exactly as the clock
 does (a wall time skipped by spring-forward lands on the instant after the
 gap; a repeated wall time of fall-back opens a window in each repetition).
+
+Crossing rule: an automatic start OUTSIDE the window is also held while the
+task's last successful run duration says it would run into the next window's
+start (`crossing_hold_end`); it starts after that window. A task whose last
+duration is longer than the whole free period between two windows is never
+held for this (it could never fit, so it would starve); no history, a manual
+run and an empty setting are unaffected, and a run already going is never
+touched.
 """
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional

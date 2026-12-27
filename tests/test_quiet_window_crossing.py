@@ -177,3 +177,30 @@ async def test_a_run_already_going_is_not_stopped_by_the_crossing_rule(sqlite_en
     transfer.release()
     await drain()
     assert [r.state for r in runs_for(sqlite_engine, task)].count(RunState.success) >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_only_crosses_after_a_slow_admission_is_held(
+    sqlite_engine, tmp_path, window, transfer, monkeypatch
+):
+    """At pass start 40 min fits before 01:00; the admission takes the clock to 00:30."""
+    from pullbackup.services import capacity
+
+    window.now = z(2026, 11, 2, 0, 10, 0)
+    task = make(sqlite_engine, tmp_path, "rsync", window)
+    seed_success(sqlite_engine, task, 40 * 60)
+    real = capacity.admit
+    calls = []
+
+    async def slow_admit(session, task, now):
+        calls.append(task.id)
+        window.now = z(2026, 11, 2, 0, 30, 0)
+        return await real(session, task, now)
+
+    monkeypatch.setattr(capacity, "admit", slow_admit)
+    await scheduler._execute(task)
+    await dispatcher.dispatch_due()
+    assert calls
+    assert transfer.started() == 0
+    row = debt(sqlite_engine, task)
+    assert (row.status, row.attempts, row.wait_reason) == (due.DUE, 0, quiet_window.WAIT_REASON)

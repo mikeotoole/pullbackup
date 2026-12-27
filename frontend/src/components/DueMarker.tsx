@@ -50,7 +50,7 @@ function quietView(t: Task): DueView {
   return {
     kind: "quiet",
     text: at ? `waiting · quiet window until ${at}` : "waiting · quiet window",
-    title: `No backup starts during the quiet window${until ? ` (ends ${until})` : ""}. The owed backup is kept, spends no retry, and starts once the window ends. A manual run still starts.`,
+    title: `No backup starts during the quiet window, and one that would not finish before the next window opens waits for it${until ? ` (ends ${until})` : ""}. The owed backup is kept, spends no retry, and starts once the window ends. A manual run still starts.`,
   };
 }
 
