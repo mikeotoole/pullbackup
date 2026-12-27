@@ -61,6 +61,9 @@ WINDOW_CASES = [
     pytest.param("America/Denver", "01:00-08:00", z(2026, 3, 8, 14, 0), None, id="spring-end-is-outside"),
     # An end that does not exist (02:30) lands after the gap, never before the start.
     pytest.param("America/Denver", "01:00-02:30", z(2026, 3, 8, 9, 0), z(2026, 3, 8, 9, 30), id="spring-end-in-gap"),
+    # A start that does not exist (02:30) opens after the gap, not before it.
+    pytest.param("America/Denver", "02:30-04:00", z(2026, 3, 8, 8, 45), None, id="spring-start-in-gap-not-before-it"),
+    pytest.param("America/Denver", "02:30-04:00", z(2026, 3, 8, 9, 30), z(2026, 3, 8, 10, 0), id="spring-start-in-gap-opens-after"),
     # Fall back 2026-11-01 (02:00 MDT -> 01:00 MST at 08:00Z): the window is 4h long.
     pytest.param("America/Denver", "00:00-03:00", z(2026, 11, 1, 8, 30), z(2026, 11, 1, 10, 0), id="fall-repeated-hour"),
     pytest.param("America/Denver", "00:00-03:00", z(2026, 11, 1, 9, 59), z(2026, 11, 1, 10, 0), id="fall-last-minute"),
