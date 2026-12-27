@@ -64,16 +64,25 @@ not an error.
 
 ## Health
 
-Waiting for the window is not a fault by itself. For an occurrence the window
-holds (the owed occurrence falls inside the window, OR its ordinary freshness
-deadline falls inside the window, i.e. it came just before the window and is
-still waiting when it opens), the freshness deadline is
-no earlier than the **window end plus that task's ordinary grace** (and its
-bounded queue allowance, if it has one): a held task
-reports `delayed` through the whole window, and after the window the ordinary
-grace runs from its end (stale if it still has not succeeded). The Kuma push
-monitor's expiry interval is lengthened by the longest the window can hold
-(nominal length plus one DST hour), so silenced pushes never expire it.
+Waiting for the window is not a fault by itself, so only HELD work is excused. An
+owed occurrence is **window-held** when all of these hold:
+
+- a due row exists for it (`due_status` `due`, or `dispatched` once it has been
+  started), as the dispatcher writes it: waiting is `due` with
+  `wait_reason: quiet_window`; running is `dispatched` with an active run;
+- the task has a prior success;
+- no attempt for it has failed (no recorded attempt, no failed or cancelled
+  latest attempt for this occurrence), and it is not capacity-blocked;
+- it was not already stale when the window opened: its ordinary deadline is
+  later than the window start and it fell due before the window end. The window
+  is the one open at the owed time, else the next to open.
+
+For such an occurrence the deadline is `max(ordinary deadline, window end + the
+task's ordinary grace)`, both while it waits and while it runs, including after
+the window has ended. It reports `delayed` until then and is `stale` (Kuma DOWN)
+if still unsuccessful after it. A later window never excuses an older occurrence.
+The Kuma push monitor's expiry interval is lengthened by the longest the window
+can hold (nominal length plus one DST hour), so silenced pushes never expire it.
 
 **Existing Kuma monitors keep their old interval until it is rewritten.** The
 interval is applied only on monitor creation, a cron or enabled edit, owed ops,
@@ -85,13 +94,13 @@ That is a separately approved operational step; until it runs, a monitor with th
 old expiry can go DOWN during the silence. The longer expiry is added to every
 monitor, so a dead process is noticed later (see `docs/freshness.md`).
 
-Only the planned hold is excused. These stay `stale` (Kuma DOWN) during the
-window: a task already past its deadline before the window opened (neither its
-owed occurrence nor its deadline is inside the window), one that never succeeded, one with a failed
-attempt (retrying, exhausted, blocked, last attempt failed or cancelled), a
-capacity block, or another stale reason (destination missing, source snapshot
-too old / missing / invalid age). `last_success_at` is never refreshed by a
-hold. Empty setting: the deadline and the expiry are unchanged.
+Nothing else is excused; these behave exactly as without a window: a reason
+`missed` with no due row (stale at its ordinary deadline, even inside the
+window), a failed, retrying, exhausted or blocked occurrence, a task that never
+succeeded, a capacity-blocked row (kept simple: the capacity reason is never
+excused, and the bounded queue allowance applies as it does without a window),
+and the destination and source-snapshot reasons. `last_success_at` is never
+refreshed by a hold. Empty setting: the deadline and the expiry are unchanged.
 
 Tests: `tests/test_quiet_window.py`, `tests/test_quiet_window_health.py`,
 `frontend/src/__tests__/quietWindow.test.js`.
