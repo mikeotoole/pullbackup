@@ -249,3 +249,41 @@ def test_kuma_push_expiry_outlasts_the_longest_silence_the_window_causes(monkeyp
 )
 def test_holding_window_is_the_earliest_window_ending_after_the_instant(monkeypatch, clock, spec, instant, expected):  # noqa: F811
     assert quiet_window.holding_window(instant, spec) == expected
+
+
+# Fall-back, Denver 2026-11-01: 01:30 happens twice (07:30Z MDT, 08:30Z MST). The
+# dispatcher holds until the LATEST end (`window_end`), so health must too.
+@pytest.mark.parametrize("spec", ["00:00-01:30", "22:00-01:30"])
+def test_holding_window_end_in_the_repeated_hour_is_the_latest_end_like_window_end(monkeypatch, clock, spec):  # noqa: F811
+    monkeypatch.setenv("TZ", "America/Denver")
+    monkeypatch.setattr(quiet_window.settings, "quiet_window", spec)
+    held = quiet_window.holding_window(at(2026, 11, 1, 6, 0), spec)
+    assert held[1] == at(2026, 11, 1, 8, 30)
+    assert quiet_window.window_end(at(2026, 11, 1, 8, 20), spec) == held[1]
+
+
+@pytest.mark.parametrize("row", [WAITING, RUNNING], ids=["waiting", "running"])
+@pytest.mark.parametrize("spec", ["00:00-01:30", "22:00-01:30"])
+def test_window_end_in_the_repeated_hour_holds_until_the_dispatcher_does(monkeypatch, clock, row, spec):  # noqa: F811
+    monkeypatch.setenv("TZ", "America/Denver")
+    monkeypatch.setattr(quiet_window.settings, "quiet_window", spec)
+    success = ok(at(2026, 11, 1, 5, 0))
+    g = grace(HOURLY[0])
+    end = at(2026, 11, 1, 8, 30)
+    for now in (at(2026, 11, 1, 8, 0), at(2026, 11, 1, 8, 20), end, end + g):
+        result = project(HOURLY[0], now, success=success, **row)
+        assert (result.state, result.kuma_status) != (freshness.STALE, "down"), now
+    assert project(HOURLY[0], end + g + timedelta(seconds=1), success=success, **row).state == freshness.STALE
+
+
+# The dispatcher marks EVERY undispatched row quiet_window inside the window, even
+# one blocked on destination capacity, so the open circuit (capacity_cause) is the
+# only signal: such a row is not excused and is stale exactly as without a window.
+@pytest.mark.parametrize("cause", ["pool/ds", "pool"])
+def test_capacity_blocked_row_labelled_quiet_window_is_not_excused(window, monkeypatch, cause):
+    now = at(2026, 11, 2, 5, 0)
+    result = project(HOURLY[0], now, success=ok(HOURLY[1]), capacity_cause=cause, **WAITING)
+    assert (result.state, result.kuma_status) == (freshness.STALE, "down")
+    monkeypatch.setattr(quiet_window.settings, "quiet_window", "")
+    without = project(HOURLY[0], now, success=ok(HOURLY[1]), capacity_cause=cause, **WAITING)
+    assert result.deadline_at == without.deadline_at

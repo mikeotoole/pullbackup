@@ -97,8 +97,11 @@ monitor, so a dead process is noticed later (see `docs/freshness.md`).
 Nothing else is excused; these behave exactly as without a window: a reason
 `missed` with no due row (stale at its ordinary deadline, even inside the
 window), a failed, retrying, exhausted or blocked occurrence, a task that never
-succeeded, a capacity-blocked row (kept simple: the capacity reason is never
-excused, and the bounded queue allowance applies as it does without a window),
+succeeded, a capacity-blocked task (while the destination capacity circuit is
+open the task is not excused, because inside the window the dispatcher labels
+every undispatched row `quiet_window`, capacity-blocked ones included, so the
+open circuit is the only signal; it is stale at its ordinary deadline as without
+a window, and the bounded queue allowance applies as usual),
 and the destination and source-snapshot reasons. `last_success_at` is never
 refreshed by a hold. Empty setting: the deadline and the expiry are unchanged.
 

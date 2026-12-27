@@ -330,6 +330,7 @@ def _project(
     # failed/retry/exhausted/blocked, never-succeeded keep the normal deadline.
     if (
         last_success is not None
+        and capacity_cause is None  # the dispatcher relabels capacity-blocked rows quiet_window
         and due_status in (due.DUE, due.DISPATCHED)
         and not attempts
         and reason in (DUE_STATUS_REASON[due.DUE], DUE_STATUS_REASON[due.DISPATCHED])

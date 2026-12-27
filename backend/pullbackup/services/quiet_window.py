@@ -66,15 +66,22 @@ def holding_window(instant: datetime, spec: Optional[str] = None) -> Optional[tu
     instant = instant.astimezone(timezone.utc)
     today = instant.astimezone(tz).date()
     wraps = end < start
-    best: Optional[tuple[datetime, datetime]] = None
+    found: list[tuple[datetime, datetime]] = []
     for offset in (-1, 0, 1, 2):
         day = today + timedelta(days=offset)
         starts = _instants(day, start, tz)
         ends = _instants(day + timedelta(days=1 if wraps else 0), end, tz)
         for fold in (0, 1):
-            if ends[fold] > instant and starts[fold] < ends[fold] and (best is None or ends[fold] < best[1]):
-                best = (starts[fold], ends[fold])
-    return best
+            if ends[fold] > instant and starts[fold] < ends[fold]:
+                found.append((starts[fold], ends[fold]))
+    if not found:
+        return None
+    first = min(found, key=lambda w: w[1])
+    # Fall-back repeats a wall time: fold intervals overlapping the earliest one
+    # are the SAME window, and (like `window_end`, which the dispatcher holds
+    # by) it lasts until the latest of their ends.
+    latest = max((w[1] for w in found if w[0] < first[1]), default=first[1])
+    return (first[0], max(latest, first[1]))
 
 
 def window_end(now: datetime, spec: Optional[str] = None) -> Optional[datetime]:
