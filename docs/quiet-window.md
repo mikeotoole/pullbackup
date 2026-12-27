@@ -1,0 +1,68 @@
+# Quiet window
+
+Pullback copies to the backup host slow Proxmox VM backups. The quiet window is
+a daily stretch of the day in which Pullback **starts no copy**.
+
+## Setting
+
+`PULLBACKUP_QUIET_WINDOW`, one global setting, `HH:MM-HH:MM` (24-hour).
+
+* Evaluated in the app's schedule time zone (`TZ`, the zone cron schedules use).
+* The start is inside, the end is outside: `01:00-08:00` holds from 01:00:00 to
+  07:59:59.
+* A window may wrap midnight: `22:00-06:00`.
+* Empty (the default) is off. There are no built-in hours; the real hours are a
+  deploy setting.
+* An invalid value (`25:00-08:00`, `01:00-08`, `01:00-01:00`, two windows, ...)
+  stops the process at startup with an error that names the variable.
+
+## What is held
+
+Every **automatic** start of every task type (rsync and syncoid): a scheduled
+occurrence, a retry, catch-up after a restart, and work already queued behind a
+busy source or the concurrency limit. They all pass through the dispatcher, which
+checks the window once per pass.
+
+A held task keeps its debt untouched:
+
+* no run is created and **no retry is spent**;
+* the owed occurrence (`due_at`) does not move and none is lost; several
+  occurrences that arrive while held are already one coalesced obligation per
+  task, so the task runs **once** after the window;
+* after the window ends it starts under the usual limits (global concurrency,
+  one run per source, destination exclusion, destination capacity). The
+  dispatcher re-examines the queue at least every 15 seconds, so that is within
+  one pump interval of the end.
+
+Not affected:
+
+* a run **already in progress** when the window opens is left to finish
+  (stopping running copies is out of scope);
+* a manual **run now** (`POST /api/tasks/{id}/run`) still starts, as explicit
+  operator intent.
+
+## Daylight saving
+
+The window is turned into UTC instants from the local wall times, so a DST day
+is as long as the clock says: `01:00-08:00` is 6 hours on a spring-forward day
+and 8 hours on a fall-back day. An end that does not exist (the skipped hour)
+lands on the instant after the gap. A window inside a repeated hour
+(`01:00-01:30` on fall-back day) opens in each repetition.
+
+## Seeing it
+
+`GET /api/tasks` shows, for a held task, `wait_reason: "quiet_window"` and
+`quiet_window_until` (UTC, the end of the current window; computed when the
+list is read, so it is empty as soon as the window is over or switched off). The
+tasks list shows `waiting · quiet window until HH:MM`; this is a calm marker,
+not an error.
+
+## Health
+
+Waiting for the window is not a fault by itself. The freshness deadline is the
+ordinary one (first owed occurrence plus its grace), unchanged by the window: a
+held task reports `delayed` until that deadline and `stale` after it, exactly as
+if it had not been started for any other reason. The window does not extend the
+deadline, so choose hours that fit the task cadence and grace.
+
+Tests: `tests/test_quiet_window.py`, `frontend/src/__tests__/quietWindow.test.js`.

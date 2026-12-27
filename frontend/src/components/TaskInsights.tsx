@@ -52,6 +52,7 @@ export const WAIT_REASON_LABELS: Record<string, string> = {
   capacity: "waiting for a free slot",
   task_active: "already running",
   destination_capacity: "destination full",
+  quiet_window: "quiet window",
 };
 
 export const MONITOR_STATE_LABELS: Record<string, string> = {

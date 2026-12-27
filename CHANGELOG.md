@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Quiet window** (`PULLBACKUP_QUIET_WINDOW`, e.g. `01:00-08:00`, schedule time
+  zone, may wrap midnight, empty = off): no scheduled, retried, catch-up or
+  queued rsync/syncoid copy starts inside it. Held work spends no retry, loses
+  no occurrence and runs once after the window; manual run-now and runs already
+  in progress are untouched. The task API shows `wait_reason: "quiet_window"`
+  and `quiet_window_until`. See `docs/quiet-window.md`.
+
 - Opt-in **source ZFS snapshot** for rsync tasks whose remote path is a dataset
   root (`source_snapshot_prefix`, `source_snapshot_max_age_hours`,
   `source_snapshot_tz`): each run copies from the newest matching snapshot

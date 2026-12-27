@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Mike O'Toole
+"""The daily quiet window: a stretch of the day in which no copy is STARTED.
+
+`PULLBACKUP_QUIET_WINDOW` (e.g. `01:00-08:00`, wall-clock times in the app's
+schedule time zone, `settings.tzinfo`, the zone cron schedules use). The window
+may wrap midnight (`22:00-06:00`). Empty (the default) is off.
+
+Only the dispatcher asks (`dispatcher.dispatch_due`), the one place that turns
+retained due work into a run, so every AUTOMATIC start (scheduled occurrence,
+retry, catch-up after restart, queued follow-up) is held the same way. A held
+row stays debt: no attempt is spent, `due_at` is untouched, and several
+occurrences that arrive meanwhile are already one coalesced row per task, so it
+runs once after the window. Manual run-now goes through `runner.admit_run`, not
+the dispatcher, and is never held. A run already started is never touched.
+
+Instants, not wall times: a window is evaluated as UTC intervals built from the
+local wall times, so a DST change shortens or lengthens it exactly as the clock
+does (a wall time skipped by spring-forward lands on the instant after the
+gap; a repeated wall time of fall-back opens a window in each repetition).
+"""
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Optional
+
+from ..config import settings, parse_quiet_window
+
+WAIT_REASON = "quiet_window"
+
+
+def _instants(day: date, minute: int, tz) -> tuple[datetime, datetime]:
+    """UTC instants of local wall time `minute` on `day`: (first, second) fold.
+
+    A repeated wall time (fall-back) has two distinct instants. A wall time that
+    does not exist (spring-forward gap) has one: both are the instant after the
+    gap, so it is not stretched backwards over the gap.
+    """
+    naive = datetime.combine(day, time(minute // 60, minute % 60))
+    first = naive.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
+    second = naive.replace(tzinfo=tz, fold=1).astimezone(timezone.utc)
+    exists = first.astimezone(tz).replace(tzinfo=None) == naive
+    return (first, second) if exists else (first, first)
+
+
+def window_end(now: datetime, spec: Optional[str] = None) -> Optional[datetime]:
+    """When the quiet window containing `now` ends (UTC), or None if `now` is outside / off."""
+    parsed = parse_quiet_window(settings.quiet_window if spec is None else spec)
+    if parsed is None:
+        return None
+    start, end = parsed
+    tz = settings.tzinfo
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    today = now.astimezone(tz).date()
+    wraps = end < start
+    best: Optional[datetime] = None
+    for offset in (-1, 0, 1):
+        day = today + timedelta(days=offset)
+        starts = _instants(day, start, tz)
+        ends = _instants(day + timedelta(days=1 if wraps else 0), end, tz)
+        for fold in (0, 1):
+            if starts[fold] <= now < ends[fold] and (best is None or ends[fold] > best):
+                best = ends[fold]
+    return best

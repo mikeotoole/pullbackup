@@ -3,6 +3,7 @@
 import ipaddress
 import logging
 import os
+import re
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -239,6 +240,11 @@ class Settings(BaseSettings):
     # hold a lockout alongside a newcomer switches the throttle off rather than
     # merely constraining it. See _validate_auth_store_max_entries.
     auth_store_max_entries: int = 100_000
+    # Daily quiet window, "HH:MM-HH:MM" in the schedule time zone (may wrap
+    # midnight). No automatic copy STARTS inside it; held work runs after it
+    # ends. Empty (the default) is off. See services/quiet_window.py and
+    # _validate_quiet_window.
+    quiet_window: str = ""
 
     matrix_homeserver: str = ""
     matrix_token: str = ""
@@ -421,6 +427,41 @@ def _validate_max_concurrent_runs(limit: int) -> None:
         )
 
 
+_QUIET_WINDOW_RE = re.compile(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})", re.ASCII)
+
+
+def parse_quiet_window(raw: str):
+    """`(start_minute, end_minute)` of the day for "HH:MM-HH:MM", None for empty/blank.
+
+    Raises ValueError for anything else: hours 00-23, minutes 00-59, and a
+    window that is not zero-length (start == end is ambiguous: empty or 24h).
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    match = _QUIET_WINDOW_RE.fullmatch(text)
+    if match is None:
+        raise ValueError(f"{text!r} is not of the form HH:MM-HH:MM")
+    h1, m1, h2, m2 = (int(g) for g in match.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+        raise ValueError(f"{text!r} has an hour above 23 or a minute above 59")
+    start, end = h1 * 60 + m1, h2 * 60 + m2
+    if start == end:
+        raise ValueError(f"{text!r} starts and ends at the same time")
+    return start, end
+
+
+def _validate_quiet_window(raw: str) -> None:
+    try:
+        parse_quiet_window(raw)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"{ENV_PREFIX}QUIET_WINDOW is invalid: {exc}. Use HH:MM-HH:MM in "
+            f"24-hour time (for example 01:00-08:00, or 22:00-06:00 to wrap "
+            f"midnight), or leave it empty to switch the quiet window off."
+        ) from exc
+
+
 ENV_FILE = ".env"
 
 
@@ -519,6 +560,7 @@ def load_settings(environ=None, env_file=ENV_FILE) -> Settings:
     _validate_max_concurrent_runs(settings.max_concurrent_runs)
     _validate_run_timeout_seconds(settings.run_timeout_seconds)
     _validate_watchdog_interval_seconds(settings.watchdog_interval_seconds)
+    _validate_quiet_window(settings.quiet_window)
 
     mk = _MatrixKumaSettings(_env_file=env_file, **_matrix_kuma(environ))
     settings.matrix_homeserver = settings.matrix_homeserver or mk.MATRIX_HOMESERVER

@@ -17,6 +17,7 @@ from ..services import advisories as advisories_svc
 from ..services import monitoring as monitoring_svc
 from ..services import queue_blocker as queue_blocker_svc
 from ..services import capacity as capacity_svc
+from ..services import quiet_window as quiet_window_svc
 from ..services.runner import (
     FORBIDDEN_SYNCOID_FLAG,
     admit_run,
@@ -184,6 +185,8 @@ class TaskOut(TaskFields):
     due_at: Optional[datetime] = None
     due_status: Optional[str] = None
     wait_reason: Optional[str] = None
+    # While wait_reason == "quiet_window": when that window ends (UTC).
+    quiet_window_until: Optional[datetime] = None
     due_queue_seq: Optional[int] = None
     retry_at: Optional[datetime] = None
     due_attempts: int = 0
@@ -334,6 +337,10 @@ def _due_fields(session: Session, t: Task) -> dict:
         due_error=row.last_error or None,
         due_coverage=row.coverage or None,
     )
+    if row.wait_reason == quiet_window_svc.WAIT_REASON and row.status in (due.DUE, due.RETRY):
+        # Live, not stored: None as soon as the window is over or switched off,
+        # even before the pump has cleared the stored reason.
+        out["quiet_window_until"] = quiet_window_svc.window_end(due._now())
     return out
 
 

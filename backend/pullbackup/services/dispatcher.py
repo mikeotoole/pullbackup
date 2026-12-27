@@ -30,6 +30,12 @@ the siblings queued before it failed. Scopes claimed by an earlier row that
 could not start are held for the rest of the pass, so a later sibling cannot
 jump it, while an unrelated source still proceeds (no head-of-line blocking).
 A running job is never interrupted to be time-sliced.
+
+Quiet window (`quiet_window.py`, PULLBACKUP_QUIET_WINDOW): while it is open
+every row that would start is HELD with `wait_reason="quiet_window"`: no run, no
+attempt spent, `due_at` untouched. The pump examines it again on every pass, so
+it runs once after the window ends under the same limits. Manual run-now does
+not come through here.
 """
 import asyncio
 import logging
@@ -41,7 +47,7 @@ from sqlmodel import Session, select
 from ..config import settings
 
 from ..models import Run, RunState, Source, Task, TaskDue
-from . import cadence, capacity, due, freshness, fs, runner
+from . import cadence, capacity, due, freshness, fs, quiet_window, runner
 
 log = logging.getLogger(__name__)
 
@@ -165,6 +171,7 @@ async def dispatch_due() -> list[int]:
             )
             claimed_sources: set[int] = set()
             claimed_dests: list[tuple[str, ...]] = []
+            quiet_until = quiet_window.window_end(now)
             for row in rows:
                 if row.status != due.DISPATCHED:
                     owner = session.get(Task, row.task_id)
@@ -183,6 +190,16 @@ async def dispatch_due() -> list[int]:
                 task = session.get(Task, row.task_id)
                 source = session.get(Source, task.source_id) if task else None
                 if task is None or source is None:
+                    continue
+                if quiet_until is not None:
+                    # Quiet window: an automatic start is HELD, not refused. The
+                    # row stays debt (same due_at, no attempt spent, no scope
+                    # claimed: nothing in it can start) and is re-examined by
+                    # every pass, so it starts once the window has ended.
+                    if row.wait_reason != quiet_window.WAIT_REASON:
+                        row.wait_reason = quiet_window.WAIT_REASON
+                        row.updated_at = now
+                        session.add(row)
                     continue
                 # An unsafe or unusable destination is NOT dropped here: the
                 # run is still created and fails in `_execute_run` with the

@@ -40,10 +40,23 @@ function capacityTitle(t: Task): string {
   return `Blocked: ${why}. Limit set by ${c.limiting_dataset}. Not an attempt: the owed backup is kept and nothing was deleted. Next check ${c.next_check_at}.`;
 }
 
-export type DueView = { kind: "queued" | "retry" | "exhausted" | "blocked" | "incomplete" | "capacity"; text: string; title: string };
+export type DueView = { kind: "queued" | "retry" | "exhausted" | "blocked" | "incomplete" | "capacity" | "quiet"; text: string; title: string };
+
+/** Quiet window (server: services/quiet_window.py): held on purpose, not unhealthy. */
+function quietView(t: Task): DueView {
+  const until = t.quiet_window_until ?? null;
+  const clock = until ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(until) ? until : `${until}Z`) : null;
+  const at = clock && Number.isFinite(clock.getTime()) ? clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null;
+  return {
+    kind: "quiet",
+    text: at ? `waiting · quiet window until ${at}` : "waiting · quiet window",
+    title: `No backup starts during the quiet window${until ? ` (ends ${until})` : ""}. The owed backup is kept, spends no retry, and starts once the window ends. A manual run still starts.`,
+  };
+}
 
 /** What the row should say about retained work, or null when it owes nothing visible. */
 export function dueView(t: Task): DueView | null {
+  if ((t.due_status === "due" || t.due_status === "retry") && t.wait_reason === "quiet_window") return quietView(t);
   switch (t.due_status) {
     case "due": {
       const why = t.wait_reason ? WAIT_REASONS[t.wait_reason] ?? t.wait_reason : "starting";

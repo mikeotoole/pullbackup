@@ -47,6 +47,10 @@ services:
       # How often to reconcile active run rows against live executions and
       # fail any this process is provably not running. Below 1 is refused.
       PULLBACKUP_WATCHDOG_INTERVAL_SECONDS: "60"
+      # Optional daily quiet window (HH:MM-HH:MM in TZ, may wrap midnight): no
+      # copy starts inside it, held work runs after. Empty = off. See
+      # docs/quiet-window.md.
+      PULLBACKUP_QUIET_WINDOW: ""
       # Required. The password must be at least 32 characters.
       # The UI signs in with these at /login and then uses a session cookie;
       # the same values keep working as HTTP Basic for scripted access and for

@@ -74,6 +74,8 @@ export type Task = {
   due_at?: string | null;
   due_status?: "due" | "dispatched" | "retry" | "exhausted" | "blocked" | null;
   wait_reason?: string | null;
+  /** While wait_reason is "quiet_window": when the quiet window ends (UTC ISO). */
+  quiet_window_until?: string | null;
   retry_at?: string | null;
   due_attempts?: number;
   due_error?: string | null;
