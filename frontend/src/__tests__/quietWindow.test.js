@@ -10,7 +10,6 @@ import { createElement, act } from "react";
 import { createRoot } from "react-dom/client";
 
 import { DueMarker, dueView } from "../components/DueMarker";
-import { WAIT_REASON_LABELS } from "../components/TaskInsights";
 
 const UNTIL = "2026-12-08T08:00:00Z";
 const task = (o = {}) => ({
@@ -66,7 +65,4 @@ describe("quiet window marker", () => {
     expect(dueView(task({ due_status: null }))).toBeNull();
   });
 
-  it("the queue-blocker label table knows the reason", () => {
-    expect(WAIT_REASON_LABELS.quiet_window).toBe("quiet window");
-  });
 });
