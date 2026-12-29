@@ -589,7 +589,11 @@ async def delete_task(task_id: int, session: Session = Depends(get_session)):
             try:
                 await k.delete(t.kuma_monitor_id)
             except Exception as e:
-                log.warning("kuma delete failed: %s", e)
+                log.warning("kuma delete failed: %s", kuma_sync.safe_error(e))
+                # The task row goes away, so the owed delete is keyed by the
+                # monitor id and retried (kuma_sync.retry_owed) until accepted.
+                kuma_sync.record_delete_failure(task_id, t.kuma_monitor_id, e)
+        kuma_sync.clear_sync_failure(task_id)
         scheduler.remove_job(task_id)
         due.forget_task(session, task_id)
         # Delete child runs first: Run.task_id is NOT NULL with no ORM cascade, so deleting the
@@ -640,6 +644,15 @@ async def _sync_kuma(t: Task, session: Session, prev_kuma: bool = False, prev_cr
             t.kuma_push_token = token
             session.add(t)
             session.commit()
+            if not t.enabled:
+                # A disabled task's monitor must not sit active (and alarm):
+                # pause it now, or owe the pause and retry it.
+                try:
+                    await k.set_active(mon_id, False)
+                except Exception as e:
+                    kuma_sync.record_sync_failure(t.id, e, ("active",))
+                    log.warning("kuma pause for task %s failed: %s", t.id, kuma_sync.safe_error(e))
+                    return
             performed = True
         elif t.kuma_enabled and t.kuma_monitor_id and (
                 t.cron != prev_cron or t.enabled != prev_enabled or kuma_sync.pending_ops(t.id)):
@@ -673,9 +686,10 @@ async def _sync_kuma(t: Task, session: Session, prev_kuma: bool = False, prev_cr
             performed = True
     except Exception as e:
         # Visible: recorded for GET /api/system/scheduler (`kuma_failures`)
-        # until a later sync of this task succeeds (a task edit, or
-        # tools/kuma_reconcile). The error text is the exception class only
-        # (it can embed the monitor URL).
+        # and persisted until the owed operation succeeds: retried
+        # automatically with backoff (kuma_sync.retry_owed), on a later sync
+        # of this task, or by tools/kuma_reconcile. The error text is the
+        # exception class only (it can embed the monitor URL).
         kuma_sync.record_sync_failure(t.id, e)
         log.warning("kuma sync for task %s failed: %s", t.id, kuma_sync.safe_error(e))
     else:

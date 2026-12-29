@@ -240,6 +240,20 @@ class KumaOwed(SQLModel, table=True):
     next_attempt_at: datetime
 
 
+class KumaOwedDelete(SQLModel, table=True):
+    """A monitor delete Kuma refused when its task was deleted (services/kuma_sync.py).
+
+    The task row is gone, so this is keyed by the monitor id and retried with
+    backoff until Kuma accepts it."""
+
+    monitor_id: int = Field(primary_key=True)
+    task_id: int
+    error: str = ""
+    attempts: int = 1
+    first_failed_at: datetime
+    next_attempt_at: datetime
+
+
 class DestinationObservation(SQLModel, table=True):
     """An rsync destination seen missing/empty after success `run_id` (services/freshness.py).
 

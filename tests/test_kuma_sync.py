@@ -804,3 +804,110 @@ def test_the_scheduler_registers_the_owed_retry_as_its_own_job(sqlite_engine, mo
     scheduler.start()
     job = sched.get_job(kuma_sync.RETRY_JOB_ID)
     assert job is not None and job.func == kuma_sync.retry_job
+
+
+# ---- review round: retry vs save race, refused delete, disabled create ------
+
+class Creating:
+    """Monitor client that mints a new monitor id per create and logs every call."""
+
+    def __init__(self, delay=0.0, refuse=()):
+        self.calls, self.delay, self.refuse, self.next_id = [], delay, set(refuse), 100
+
+    async def create_push_monitor(self, name, interval):
+        self.calls.append(("create",))
+        if "create" in self.refuse:
+            raise RuntimeError("refused")
+        await asyncio.sleep(self.delay)
+        self.next_id += 1
+        return self.next_id, f"tok-{self.next_id}"
+
+    async def update_interval(self, mid, interval):
+        self.calls.append(("interval", mid))
+
+    async def set_active(self, mid, active):
+        self.calls.append(("active", mid, active))
+        if "active" in self.refuse:
+            raise RuntimeError("refused")
+
+    async def delete(self, mid):
+        self.calls.append(("delete", mid))
+        if "delete" in self.refuse:
+            raise RuntimeError("refused")
+
+
+@pytest.mark.asyncio
+async def test_a_retried_create_racing_a_task_save_creates_exactly_one_monitor(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid = add_task(sqlite_engine, tmp_path, STALE_NOW)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, tid)
+        t.kuma_monitor_id = None
+        t.kuma_push_token = None
+        s.add(t)
+        s.commit()
+    kuma_sync.record_sync_failure(tid, RuntimeError("x"), ())
+    fake = Creating(delay=0.05)
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: fake)
+    monkeypatch.setattr(kuma_sync, "push_heartbeat", Recorder())
+    monkeypatch.setattr(tasks_api.scheduler, "upsert_job", lambda t: None)
+    with Session(sqlite_engine) as s:
+        data = tasks_api.TaskIn.model_validate(s.get(Task, tid).model_dump(include=set(tasks_api.TaskIn.model_fields)))
+
+    async def save():
+        await asyncio.sleep(0.01)  # the retry is already inside its create
+        with Session(sqlite_engine) as s2:
+            await tasks_api.update_task(tid, data, s2)
+
+    await asyncio.gather(kuma_sync.retry_owed(now=utcnow() + timedelta(hours=1)), save())
+    assert [c for c in fake.calls if c[0] == "create"] == [("create",)]
+    with Session(sqlite_engine) as s:
+        assert s.get(Task, tid).kuma_monitor_id == 101
+
+
+@pytest.mark.asyncio
+async def test_a_refused_monitor_delete_on_task_deletion_is_persisted_and_retried(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid = add_task(sqlite_engine, tmp_path, STALE_NOW)
+    fake = Creating(refuse={"delete"})
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: fake)
+    monkeypatch.setattr(tasks_api.scheduler, "remove_job", lambda i: None)
+    with Session(sqlite_engine) as s:
+        await tasks_api.delete_task(tid, s)
+    with Session(sqlite_engine) as s:
+        assert s.get(Task, tid) is None
+    assert _fail_kinds() == [(tid, "configuration")]
+    # Still owed after a restart, and refused again: backs off, stays visible.
+    assert await kuma_sync.retry_owed(now=utcnow() + timedelta(hours=1)) == [tid]
+    assert _fail_kinds() == [(tid, "configuration")]
+    fake.refuse.clear()
+    assert await kuma_sync.retry_owed(now=utcnow() + timedelta(hours=3)) == [tid]
+    assert fake.calls[-1] == ("delete", 9)
+    assert _fail_kinds() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,refuse,want", [
+    pytest.param(False, (), [("active", 101, False)], id="disabled-task-monitor-created-paused"),
+    pytest.param(False, ("active",), [("active", 101, False)], id="refused-pause-is-owed-and-retried"),
+    pytest.param(True, (), [], id="enabled-task-monitor-left-active"),
+])
+async def test_a_monitor_created_for_a_disabled_task_ends_paused(sqlite_engine, tmp_path, clock, monkeypatch, enabled, refuse, want):
+    tid = add_task(sqlite_engine, tmp_path, STALE_NOW, enabled=enabled)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, tid)
+        t.kuma_monitor_id = None
+        t.kuma_push_token = None
+        s.add(t)
+        s.commit()
+    fake = Creating(refuse=refuse)
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: fake)
+    monkeypatch.setattr(kuma_sync, "push_heartbeat", Recorder())
+    with Session(sqlite_engine) as s:
+        await tasks_api._sync_kuma(s.get(Task, tid), s)
+    assert [c for c in fake.calls if c[0] == "active"] == want
+    if refuse:
+        assert _fail_kinds() == [(tid, "configuration")]
+        fake.refuse.clear()
+        await kuma_sync.retry_owed(now=utcnow() + timedelta(hours=1))
+        assert [c for c in fake.calls if c[0] == "active"] == want * 2
+        assert [c for c in fake.calls if c[0] == "create"] == [("create",)]
+    assert _fail_kinds() == []
