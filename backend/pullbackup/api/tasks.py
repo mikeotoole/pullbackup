@@ -691,6 +691,9 @@ async def _sync_kuma(t: Task, session: Session, prev_kuma: bool = False, prev_cr
         # of this task, or by tools/kuma_reconcile. The error text is the
         # exception class only (it can embed the monitor URL).
         kuma_sync.record_sync_failure(t.id, e)
+        orphan = getattr(e, "monitor_id", None)
+        if orphan is not None:  # half-made monitor Kuma would not delete
+            kuma_sync.record_delete_failure(t.id, orphan, e)
         log.warning("kuma sync for task %s failed: %s", t.id, kuma_sync.safe_error(e))
     else:
         # Clear only when a monitor operation actually ran and succeeded: a
