@@ -30,14 +30,14 @@ the monitor token and must never reach a log or an API response.
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
 
 import httpx
 from sqlmodel import Session, select
 
 from ..config import settings
-from ..models import Task, utcnow
+from ..models import KumaOwed, Task, utcnow
 from . import freshness
 
 log = logging.getLogger(__name__)
@@ -73,10 +73,13 @@ class SyncOutcome:
 # task_id -> newest outcome. In memory: it exists to make delivery failure
 # visible while it is happening; the next sweep rebuilds it after a restart.
 _outcomes: dict[int, SyncOutcome] = {}
-# task_id -> error text for failed monitor CONFIGURATION (create/edit/delete).
-_sync_failures: dict[int, str] = {}
-# task_id -> operations ("create"|"interval"|"active"|"delete") still owed.
-_pending_ops: dict[int, tuple[str, ...]] = {}
+# Owed monitor CONFIGURATION operations (create/interval/active/delete) are
+# persisted in the KumaOwed table so a restart does not forget them.
+
+RETRY_INTERVAL_SECONDS = 30
+RETRY_JOB_ID = "kuma-owed-retry"
+RETRY_BASE_SECONDS = 30
+RETRY_MAX_SECONDS = 900
 
 
 def _engine():
@@ -203,21 +206,46 @@ async def sweep_job() -> None:
         log.exception("kuma freshness sweep failed")
 
 
-def record_sync_failure(task_id: int, error: BaseException, pending: tuple[str, ...] = ()) -> None:
-    """Record a failed configuration sync together with the operations that
+def retry_delay_seconds(attempts: int) -> int:
+    """Backoff after `attempts` failures: 30s, 60s, 120s ... capped at 15 minutes."""
+    return min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** max(0, attempts - 1))
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def record_sync_failure(task_id: int, error: BaseException, pending: tuple[str, ...] = (),
+                        *, now: Optional[datetime] = None) -> None:
+    """Persist a failed configuration sync together with the operations that
     did NOT complete (the failed one and any later one it blocked), so a later
-    sync retries exactly those and clears the failure only when they succeed."""
-    _sync_failures[task_id] = safe_error(error)
-    _pending_ops[task_id] = tuple(pending)
+    sync retries exactly those and clears the failure only when they succeed.
+    Each repeat failure lengthens the backoff."""
+    now = now or utcnow()
+    with Session(_engine()) as s:
+        row = s.get(KumaOwed, task_id)
+        if row is None:
+            row = KumaOwed(task_id=task_id, attempts=0, first_failed_at=now, next_attempt_at=now)
+        row.attempts += 1
+        row.ops = ",".join(pending)
+        row.error = safe_error(error)
+        row.next_attempt_at = now + timedelta(seconds=retry_delay_seconds(row.attempts))
+        s.add(row)
+        s.commit()
 
 
 def pending_ops(task_id: int) -> tuple[str, ...]:
-    return _pending_ops.get(task_id, ())
+    with Session(_engine()) as s:
+        row = s.get(KumaOwed, task_id)
+    return tuple(o for o in row.ops.split(",") if o) if row else ()
 
 
 def clear_sync_failure(task_id: int) -> None:
-    _sync_failures.pop(task_id, None)
-    _pending_ops.pop(task_id, None)
+    with Session(_engine()) as s:
+        row = s.get(KumaOwed, task_id)
+        if row is not None:
+            s.delete(row)
+            s.commit()
 
 
 def failures() -> list[dict]:
@@ -228,6 +256,56 @@ def failures() -> list[dict]:
         for o in _outcomes.values()
         if not o.ok
     ]
-    rows += [{"task_id": t, "kind": "configuration", "error": e, "attempts": 1, "at": None}
-             for t, e in _sync_failures.items()]
+    with Session(_engine()) as s:
+        owed = s.exec(select(KumaOwed)).all()
+    rows += [{"task_id": r.task_id, "kind": "configuration", "error": r.error, "attempts": r.attempts,
+              "at": None} for r in owed]
     return sorted(rows, key=lambda r: (r["task_id"], r["kind"]))
+
+
+async def retry_owed(*, now: Optional[datetime] = None) -> list[int]:
+    """Retry owed monitor operations whose backoff has elapsed, ONE AT A TIME,
+    without any task edit. Returns the task ids attempted. A row whose task no
+    longer owes anything (deleted, monitoring off with no monitor) is dropped."""
+    from .. import models
+    from . import kuma as kuma_mod
+    from ..api import tasks as tasks_api
+
+    now = now or utcnow()
+    if kuma_mod.client() is None:
+        return []
+    with Session(_engine()) as s:
+        due_ids = [r.task_id for r in s.exec(select(KumaOwed).order_by(KumaOwed.next_attempt_at)).all()
+                   if _aware(r.next_attempt_at) <= now]
+    attempted = []
+    for task_id in due_ids:
+        attempted.append(task_id)
+        with Session(_engine()) as s:
+            row = s.get(KumaOwed, task_id)
+            before = None if row is None else (row.attempts, row.next_attempt_at)
+            t = s.get(models.Task, task_id)
+            if t is None:
+                clear_sync_failure(task_id)
+                continue
+            try:
+                await tasks_api._sync_kuma(t, s)
+            except Exception as e:  # noqa: BLE001 - one task never stops the retry
+                log.warning("kuma retry for task %s failed: %s", task_id, safe_error(e))
+                record_sync_failure(task_id, e, pending_ops(task_id), now=now)
+                continue
+            with Session(_engine()) as fresh:
+                row = fresh.get(KumaOwed, task_id)
+                after = None if row is None else (row.attempts, row.next_attempt_at)
+            # Still owed and no failure was recorded this time: nothing was
+            # actually owed any more (no operation ran), so stop carrying it.
+            if after is not None and before == after:
+                clear_sync_failure(task_id)
+    return attempted
+
+
+async def retry_job() -> None:
+    """Scheduler entry for the automatic retry of owed monitor operations."""
+    try:
+        await retry_owed()
+    except Exception:
+        log.exception("kuma owed-operation retry failed")

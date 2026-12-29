@@ -6,14 +6,16 @@ or a real token (tokens are obvious fixtures).
 """
 from datetime import datetime, timedelta, timezone
 
+import asyncio
+import time
 import httpx
 import pytest
 from pullbackup.api import system as system_api
 from pullbackup.api import tasks as tasks_api
-from pullbackup.models import Run, RunState, Task, TaskDue
+from pullbackup.models import Run, RunState, Task, TaskDue, utcnow
 from pullbackup.services import due, freshness, kuma_sync
 from pullbackup.tools import kuma_reconcile
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from test_due_work import clock, make_source, make_task, sqlite_engine  # noqa: F401
 
@@ -31,8 +33,6 @@ def env(clock, monkeypatch):
     # Depends on `clock` so this runs AFTER it: the clock fixture pins TZ=UTC.
     monkeypatch.setenv("TZ", "America/Denver")
     monkeypatch.setattr(kuma_sync, "_outcomes", {})
-    monkeypatch.setattr(kuma_sync, "_sync_failures", {})
-    monkeypatch.setattr(kuma_sync, "_pending_ops", {})
     s = kuma_sync.settings
     monkeypatch.setattr(s, "uptime_kuma_url", "http://kuma.invalid")
     monkeypatch.setattr(s, "uptime_kuma_username", "u")
@@ -661,3 +661,146 @@ async def test_an_unrelated_successful_edit_does_not_clear_a_refused_interval(sq
         t.enabled = False
         await tasks_api._sync_kuma(t, s, prev_cron=t.cron, prev_enabled=True)
     assert _fail_kinds() == [(tid, "configuration")]
+
+
+# ---- owed operations are durable, retried by themselves, paced -------------
+
+def _owed_rows(engine):
+    from pullbackup.models import KumaOwed
+
+    with Session(engine) as s:
+        return {r.task_id: r for r in s.exec(select(KumaOwed)).all()}
+
+
+async def _first_failure(engine, tmp_path, monkeypatch, *, enabled, failing, prev_enabled):
+    tid = add_task(engine, tmp_path, STALE_NOW, enabled=enabled)
+    monkeypatch.setattr(kuma_sync, "push_heartbeat", Recorder())
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: Scripted(refuse={failing}))
+    with Session(engine) as s:
+        await tasks_api._sync_kuma(s.get(Task, tid), s, prev_cron="0 4 * * *", prev_enabled=prev_enabled)
+    return tid
+
+
+@pytest.mark.asyncio
+async def test_owed_operations_are_persisted_so_a_restart_keeps_them(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid = await _first_failure(sqlite_engine, tmp_path, monkeypatch, enabled=True, failing="active", prev_enabled=False)
+    # "Restart": no module state is consulted, only the database file.
+    from sqlmodel import create_engine
+    reopened = create_engine(f"sqlite:///{tmp_path / 'pullbackup.db'}")
+    row = _owed_rows(reopened)[tid]
+    assert row.ops == "active" and row.error == "RuntimeError"
+    assert [(f["task_id"], f["kind"]) for f in kuma_sync.failures()] == [(tid, "configuration")]
+    assert kuma_sync.pending_ops(tid) == ("active",)
+
+
+RETRY_ROWS = [
+    pytest.param(True, False, True, id="failed-re-enable-ends-active"),
+    pytest.param(False, True, False, id="disabled-task-stays-paused"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,prev_enabled,want_active", RETRY_ROWS)
+async def test_retry_owed_finishes_the_operation_without_a_task_edit(
+        sqlite_engine, tmp_path, clock, monkeypatch, enabled, prev_enabled, want_active):
+    tid = await _first_failure(sqlite_engine, tmp_path, monkeypatch, enabled=enabled, failing="active", prev_enabled=prev_enabled)
+    ok = Scripted()
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: ok)
+    t0 = utcnow()
+    # Inside the backoff nothing is attempted and the failure stays visible.
+    assert await kuma_sync.retry_owed(now=t0) == []
+    assert _fail_kinds() == [(tid, "configuration")]
+    later = t0 + timedelta(seconds=kuma_sync.retry_delay_seconds(1) + 1)
+    assert await kuma_sync.retry_owed(now=later) == [tid]
+    assert [c for c in ok.calls if c[0] == "active"] == [("active", 9, want_active)]
+    assert _fail_kinds() == [] and _owed_rows(sqlite_engine) == {}
+
+
+@pytest.mark.asyncio
+async def test_retry_owed_backs_off_and_keeps_the_failure_while_it_is_refused(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid = await _first_failure(sqlite_engine, tmp_path, monkeypatch, enabled=True, failing="active", prev_enabled=False)
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: Scripted(refuse={"active"}))
+    now = utcnow() + timedelta(hours=1)
+    delays = []
+    for _ in range(4):
+        assert await kuma_sync.retry_owed(now=now) == [tid]
+        row = _owed_rows(sqlite_engine)[tid]
+        delays.append((kuma_sync._aware(row.next_attempt_at) - now).total_seconds())
+        assert _fail_kinds() == [(tid, "configuration")]
+        now += timedelta(seconds=delays[-1] + 1)
+    assert delays == sorted(delays) and len(set(delays)) == 4 and delays[-1] <= kuma_sync.RETRY_MAX_SECONDS
+    assert kuma_sync.retry_delay_seconds(50) == kuma_sync.RETRY_MAX_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_retry_owed_runs_one_task_at_a_time_and_survives_one_failing(sqlite_engine, tmp_path, clock, monkeypatch):
+    a = await _first_failure(sqlite_engine, tmp_path, monkeypatch, enabled=True, failing="active", prev_enabled=False)
+    b = add_task(sqlite_engine, tmp_path, STALE_NOW, source="other")
+    kuma_sync.record_sync_failure(b, RuntimeError("x"), ("active",))
+    in_flight, peak = [], []
+
+    class Slow(Scripted):
+        async def set_active(self, mid, active):
+            in_flight.append(1)
+            peak.append(len(in_flight))
+            await asyncio.sleep(0.01)
+            in_flight.pop()
+            return await super().set_active(mid, active)
+
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: Slow())
+    done = await kuma_sync.retry_owed(now=utcnow() + timedelta(hours=1))
+    assert sorted(done) == sorted([a, b]) and max(peak) == 1
+    assert _fail_kinds() == []
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_owes_nothing_is_dropped_not_carried_forever(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid = add_task(sqlite_engine, tmp_path, STALE_NOW, kuma=False)
+    kuma_sync.record_sync_failure(tid, RuntimeError("x"), ())
+    gone = 9999
+    kuma_sync.record_sync_failure(gone, RuntimeError("x"), ("active",))
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: Scripted())
+    await kuma_sync.retry_owed(now=utcnow() + timedelta(hours=1))
+    assert _owed_rows(sqlite_engine) == {}
+
+
+@pytest.mark.asyncio
+async def test_retry_owed_does_nothing_while_kuma_is_not_configured(sqlite_engine, tmp_path, clock, monkeypatch):
+    tid = await _first_failure(sqlite_engine, tmp_path, monkeypatch, enabled=True, failing="active", prev_enabled=False)
+    monkeypatch.setattr(tasks_api.kuma, "client", lambda: None)
+    assert await kuma_sync.retry_owed(now=utcnow() + timedelta(hours=1)) == []
+    assert tid in _owed_rows(sqlite_engine)
+
+
+@pytest.mark.asyncio
+async def test_kuma_calls_are_serialised_and_paced(monkeypatch):
+    from pullbackup.services import kuma as kuma_mod
+
+    monkeypatch.setattr(kuma_mod, "_gate", {})
+    monkeypatch.setattr(kuma_mod, "LOGIN_MIN_GAP_SECONDS", 0.05)
+    starts, active, peak = [], [], []
+
+    async def fake(self, event, *args, timeout=10.0):
+        starts.append(time.monotonic())
+        active.append(1)
+        peak.append(len(active))
+        await asyncio.sleep(0.01)
+        active.pop()
+        return {"ok": True}
+
+    monkeypatch.setattr(kuma_mod.KumaClient, "_call_unpaced", fake)
+    c = kuma_mod.KumaClient()
+    await asyncio.gather(*[c._call("x") for _ in range(5)])
+    assert max(peak) == 1 and len(starts) == 5
+    assert all(b - a >= 0.045 for a, b in zip(starts, starts[1:]))
+
+
+def test_the_scheduler_registers_the_owed_retry_as_its_own_job(sqlite_engine, monkeypatch):
+    from pullbackup.services import scheduler
+
+    monkeypatch.setattr(scheduler, "_scheduler", None)
+    sched = scheduler.get_scheduler()
+    monkeypatch.setattr(sched, "start", lambda *a, **k: None)
+    scheduler.start()
+    job = sched.get_job(kuma_sync.RETRY_JOB_ID)
+    assert job is not None and job.func == kuma_sync.retry_job

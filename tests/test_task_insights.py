@@ -615,8 +615,6 @@ def mon(engine, tid):
 def kuma_on(monkeypatch):
     monkeypatch.setattr(type(monitoring.settings), "kuma_enabled", property(lambda self: True))
     monkeypatch.setattr(kuma_sync, "_outcomes", {})
-    monkeypatch.setattr(kuma_sync, "_sync_failures", {})
-    monkeypatch.setattr(kuma_sync, "_pending_ops", {})
 
 
 class TestMonitoring:
@@ -647,7 +645,7 @@ class TestMonitoring:
         src = make_source(sqlite_engine)
         tid = make_task(sqlite_engine, tmp_path, src, 1, clock.now, kuma_enabled=True, kuma_push_token="t", kuma_monitor_id=2)
         kuma_sync._outcomes[tid] = kuma_sync.SyncOutcome(tid, "stale", "missed", "down", True, False, 3, "ConnectError", clock.now)
-        kuma_sync._sync_failures[tid] = "HTTPStatusError"
+        kuma_sync.record_sync_failure(tid, RuntimeError("x"))
         f = mon(sqlite_engine, tid)["faults"]
         assert sorted(x["kind"] for x in f) == ["configuration", "push"]
         # and it equals what the operator endpoint already lists for this task
@@ -664,7 +662,7 @@ class TestMonitoring:
     def test_a_fault_on_a_task_with_monitoring_off_is_not_dropped(self, sqlite_engine, tmp_path, clock, kuma_on):
         src = make_source(sqlite_engine)
         tid = make_task(sqlite_engine, tmp_path, src, 1, clock.now)
-        kuma_sync._sync_failures[tid] = "ConnectError"
+        kuma_sync.record_sync_failure(tid, ConnectionError("x"))
         assert mon(sqlite_engine, tid)["state"] == "fault"
 
     def test_states_vocabulary_is_closed(self, sqlite_engine, tmp_path, clock, kuma_on):

@@ -9,6 +9,7 @@ import asyncio
 import logging
 import secrets
 import string
+import time
 from typing import Optional
 import socketio
 from ..config import settings
@@ -37,13 +38,44 @@ def cron_interval_seconds(cron: str, default: int = 3600) -> int:
     return freshness.kuma_expiry_seconds(cron)
 
 
+LOGIN_MIN_GAP_SECONDS = 3.5  # <= 17 logins/min; Kuma's login limiter is believed to be 20/min
+_gate: dict = {}  # event loop -> (Lock, monotonic time of the last call's start)
+
+
+def _lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    entry = _gate.get(loop)
+    if entry is None:
+        entry = _gate[loop] = [asyncio.Lock(), None]
+    return entry[0]
+
+
+async def _pace() -> None:
+    """Hold until LOGIN_MIN_GAP_SECONDS after the previous call started."""
+    entry = _gate[asyncio.get_running_loop()]
+    now = time.monotonic()
+    if entry[1] is not None:
+        wait = entry[1] + LOGIN_MIN_GAP_SECONDS - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+            now = time.monotonic()
+    entry[1] = now
+
+
 class KumaClient:
     def __init__(self) -> None:
         self.url = settings.uptime_kuma_url
         self.user = settings.uptime_kuma_username
         self.password = settings.uptime_kuma_password
 
+    # Every call opens its own socket AND logs in; Kuma rate-limits logins.
+    # Calls are therefore serialised and paced (see _pace).
     async def _call(self, event: str, *args, timeout: float = 10.0):
+        async with _lock():
+            await _pace()
+            return await self._call_unpaced(event, *args, timeout=timeout)
+
+    async def _call_unpaced(self, event: str, *args, timeout: float = 10.0):
         sio = socketio.AsyncClient(reconnection=False)
         await sio.connect(self.url, transports=["websocket"])
         try:

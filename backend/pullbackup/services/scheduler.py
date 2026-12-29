@@ -165,6 +165,17 @@ def start() -> None:
         max_instances=1,
         coalesce=True,
     )
+    # Owed monitor configuration (persisted in KumaOwed) is retried here with
+    # backoff, one task at a time, so it needs neither a task edit nor a
+    # surviving process.
+    sched.add_job(
+        kuma_sync.retry_job,
+        trigger=IntervalTrigger(seconds=kuma_sync.RETRY_INTERVAL_SECONDS),
+        id=kuma_sync.RETRY_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     # Low-space alert: a read-only `zfs list` per syncoid destination, one
     # Matrix notice entering low and one on recovery (capacity.low_space_sweep).
     from . import capacity

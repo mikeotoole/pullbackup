@@ -223,6 +223,23 @@ class LowSpaceState(SQLModel, table=True):
     checked_at: datetime
 
 
+class KumaOwed(SQLModel, table=True):
+    """Uptime Kuma monitor operations still owed for one task (services/kuma_sync.py).
+
+    Durable so a restart does not forget them; `next_attempt_at` is the
+    backoff the automatic retry honours. `ops` is a comma list of the
+    interval/active operations still owed; create/delete are derived from the
+    task's own state (monitoring on without a monitor / off with one), so an
+    empty `ops` row still means "retry this task"."""
+
+    task_id: int = Field(primary_key=True)
+    ops: str = ""
+    error: str = ""
+    attempts: int = 1
+    first_failed_at: datetime
+    next_attempt_at: datetime
+
+
 class DestinationObservation(SQLModel, table=True):
     """An rsync destination seen missing/empty after success `run_id` (services/freshness.py).
 
