@@ -814,12 +814,14 @@ class Creating:
     def __init__(self, delay=0.0, refuse=()):
         self.calls, self.delay, self.refuse, self.next_id = [], delay, set(refuse), 100
 
-    async def create_push_monitor(self, name, interval):
+    async def create_push_monitor(self, name, interval, on_added=None):
         self.calls.append(("create",))
         if "create" in self.refuse:
             raise RuntimeError("refused")
         await asyncio.sleep(self.delay)
         self.next_id += 1
+        if on_added is not None:
+            on_added(self.next_id)
         return self.next_id, f"tok-{self.next_id}"
 
     async def update_interval(self, mid, interval):
@@ -917,24 +919,34 @@ async def test_a_monitor_created_for_a_disabled_task_ends_paused(sqlite_engine, 
 
 class FakeKumaSocket:
     """Stands in for KumaClient._call: add ok, editMonitor refuses `edit_refusals`
-    times, deleteMonitor refuses while `delete_refuses`. Tracks live monitors."""
+    times (or forever with edit_refuses), deleteMonitor refuses while
+    `delete_refuses`. Tracks live monitors, their active state and every event."""
 
-    def __init__(self, edit_refusals=0, delete_refuses=False):
+    def __init__(self, edit_refusals=0, delete_refuses=False, edit_refuses=False):
         self.edit_refusals, self.delete_refuses = edit_refusals, delete_refuses
+        self.edit_refuses = edit_refuses
         self.live, self.adds, self.next_id = set(), 0, 100
+        self.active, self.events, self.tokens = {}, [], {}
 
     async def __call__(self, event, *args, timeout=10.0):
+        self.events.append(event)
         if event == "add":
             self.adds += 1
             self.next_id += 1
             self.live.add(self.next_id)
+            self.active[self.next_id] = True
             return {"ok": True, "monitorID": self.next_id}
         if event == "getMonitor":
             return {"ok": True, "monitor": {"id": args[0]}}
         if event == "editMonitor":
-            if self.edit_refusals > 0:
-                self.edit_refusals -= 1
+            if self.edit_refuses or self.edit_refusals > 0:
+                self.edit_refusals = max(0, self.edit_refusals - 1)
                 return {"ok": False}
+            if args[0].get("pushToken"):
+                self.tokens[args[0]["id"]] = args[0]["pushToken"]
+            return {"ok": True}
+        if event in ("pauseMonitor", "resumeMonitor"):
+            self.active[args[0]] = event == "resumeMonitor"
             return {"ok": True}
         if event == "deleteMonitor":
             if self.delete_refuses:
@@ -967,10 +979,10 @@ async def test_a_partial_create_never_leaves_more_than_one_live_monitor(sqlite_e
     monkeypatch.setattr(kuma_sync, "push_heartbeat", Recorder())
     with Session(sqlite_engine) as s:
         await tasks_api._sync_kuma(s.get(Task, tid), s)
-    assert _fail_kinds() == [(tid, "configuration")] and len(sock.live) == 0
+    assert _fail_kinds() == [(tid, "configuration")] and len(sock.live) == 1
     for i in range(refusals):
         await kuma_sync.retry_owed(now=utcnow() + timedelta(days=1 + i))
-        assert len(sock.live) <= 1
+        assert len(sock.live) == 1 and sock.adds == 1
     with Session(sqlite_engine) as s:
         t = s.get(Task, tid)
         assert t.kuma_monitor_id in sock.live and len(sock.live) == 1 and t.kuma_push_token
@@ -978,20 +990,42 @@ async def test_a_partial_create_never_leaves_more_than_one_live_monitor(sqlite_e
 
 
 @pytest.mark.asyncio
-async def test_a_half_made_monitor_that_cannot_be_deleted_is_owed_a_delete(sqlite_engine, tmp_path, clock, monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_edit_and_delete_refused_forever_never_adds_a_second_monitor_then_it_is_finished(
+        sqlite_engine, tmp_path, clock, monkeypatch, enabled):
     from pullbackup.models import KumaOwedDelete
     from pullbackup.services import kuma as kuma_mod
 
     tid = _unmonitored(sqlite_engine, tmp_path)
-    sock = FakeKumaSocket(edit_refusals=99, delete_refuses=True)
+    with Session(sqlite_engine) as s:
+        t = s.get(Task, tid)
+        t.enabled = enabled
+        s.add(t)
+        s.commit()
+    sock = FakeKumaSocket(edit_refuses=True, delete_refuses=True)
     monkeypatch.setattr(kuma_mod.KumaClient, "_call", lambda self, *a, **k: sock(*a, **k))
     monkeypatch.setattr(tasks_api.kuma, "client", lambda: kuma_mod.KumaClient())
+    monkeypatch.setattr(kuma_sync, "push_heartbeat", Recorder())
+
+    def ids():
+        with Session(sqlite_engine) as s:
+            t = s.get(Task, tid)
+            return t.kuma_monitor_id, t.kuma_push_token
+
     with Session(sqlite_engine) as s:
         await tasks_api._sync_kuma(s.get(Task, tid), s)
-    with Session(sqlite_engine) as s:
-        assert [r.monitor_id for r in s.exec(select(KumaOwedDelete)).all()] == [101]
-    sock.delete_refuses = False
-    await kuma_sync.retry_owed(now=utcnow() + timedelta(days=1))
+    assert sock.adds == 1 and len(sock.live) == 1 and ids() == (101, None)
+    for i in range(6):  # a fresh client each tick == a restart
+        await kuma_sync.retry_owed(now=utcnow() + timedelta(days=1 + i))
+        assert sock.adds == 1 and len(sock.live) == 1 and ids() == (101, None)
+    assert "deleteMonitor" not in sock.events
     with Session(sqlite_engine) as s:
         assert s.exec(select(KumaOwedDelete)).all() == []
-    assert 101 not in sock.live
+    assert _fail_kinds() == [(tid, "configuration")]
+
+    sock.edit_refuses = False
+    await kuma_sync.retry_owed(now=utcnow() + timedelta(days=30))
+    mid, token = ids()
+    assert mid == 101 and token and sock.tokens[101] == token
+    assert sock.adds == 1 and sock.live == {101} and sock.active[101] is enabled
+    assert _fail_kinds() == []

@@ -62,14 +62,6 @@ async def _pace() -> None:
     entry[1] = now
 
 
-class OrphanedMonitor(RuntimeError):
-    """A create failed after `add` and the half-made monitor could not be deleted."""
-
-    def __init__(self, monitor_id: int, cause: BaseException) -> None:
-        super().__init__(f"kuma create failed after add ({type(cause).__name__})")
-        self.monitor_id = monitor_id
-
-
 class KumaClient:
     def __init__(self) -> None:
         self.url = settings.uptime_kuma_url
@@ -94,8 +86,11 @@ class KumaClient:
         finally:
             await sio.disconnect()
 
-    async def create_push_monitor(self, name: str, interval_s: int, tag: str = "pullback") -> tuple[int, str]:
-        """Create a push monitor and return (monitor_id, push_token)."""
+    async def create_push_monitor(self, name: str, interval_s: int, tag: str = "pullback",
+                                  on_added=None) -> tuple[int, str]:
+        """Create a push monitor and return (monitor_id, push_token).
+
+        `on_added(monitor_id)` is called right after Kuma accepts the add."""
         payload = {
             "type": "push",
             "name": name,
@@ -116,20 +111,16 @@ class KumaClient:
         if not res or not res.get("ok"):
             raise RuntimeError(f"kuma add failed: {res}")
         monitor_id = res["monitorID"]
-        # The monitor id is lost if a later step fails, and the caller retries
-        # the whole create: remove the half-made monitor first so a retry never
-        # leaves an orphan push monitor (which would alarm DOWN forever). If the
-        # removal is refused too, say which monitor is owed a delete.
-        try:
-            return await self._finish_push_monitor(monitor_id)
-        except Exception as e:
-            try:
-                await self.delete(monitor_id)
-            except Exception:
-                raise OrphanedMonitor(monitor_id, e) from e
-            raise
+        # One monitor per task: the caller persists the id HERE, before any
+        # further Kuma call. A later failure leaves that monitor owed its
+        # finishing steps (finish_push_monitor); it is never deleted and
+        # recreated, so a partial create cannot orphan a second monitor.
+        if on_added is not None:
+            on_added(monitor_id)
+        return monitor_id, await self.finish_push_monitor(monitor_id)
 
-    async def _finish_push_monitor(self, monitor_id: int) -> tuple[int, str]:
+    async def finish_push_monitor(self, monitor_id: int) -> str:
+        """Mint and set the push token on an existing monitor; returns the token."""
         # Kuma does NOT auto-generate a pushToken on add — mint one and write it back via
         # editMonitor (re-asserting conditions/statuscodes so the edit validates too).
         token = _gen_push_token()
@@ -141,7 +132,7 @@ class KumaClient:
         edit = await self._call("editMonitor", mon)
         if not edit or not edit.get("ok"):
             raise RuntimeError(f"kuma editMonitor (set pushToken) failed: {edit}")
-        return monitor_id, token
+        return token
 
     async def get_monitor(self, monitor_id: int) -> dict:
         info = await self._call("getMonitor", monitor_id)

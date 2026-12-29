@@ -632,26 +632,46 @@ async def _sync_kuma(t: Task, session: Session, prev_kuma: bool = False, prev_cr
     interval = kuma.cron_interval_seconds(t.cron)
     performed = False
     try:
-        if t.kuma_enabled and not t.kuma_monitor_id:
-            # The "pullback: " prefix is the CURRENT product identifier and is
-            # renamed in tranche 2 together with the TaskForm help text that
-            # describes it. tests/test_naming_tranche1.py reads this exact
-            # literal and requires the UI text to agree, so the two cannot
-            # drift and the UI cannot misdescribe monitors that already exist
-            # in a user's Uptime Kuma instance.
-            mon_id, token = await k.create_push_monitor(f"pullback: {t.name}", interval)
-            t.kuma_monitor_id = mon_id
+        if t.kuma_enabled and (not t.kuma_monitor_id or not t.kuma_push_token):
+            # One monitor per task: with an id already persisted (a create
+            # that was cut short) only the FINISHING steps are owed; a second
+            # monitor is never added and none is deleted.
+            owed_ops: list[str] = []
+            if not t.kuma_monitor_id:
+                def _persist_id(mid: int) -> None:
+                    # Immediately after `add`, before any further Kuma call.
+                    t.kuma_monitor_id = mid
+                    session.add(t)
+                    session.commit()
+
+                # The "pullback: " prefix is the CURRENT product identifier and is
+                # renamed in tranche 2 together with the TaskForm help text that
+                # describes it. tests/test_naming_tranche1.py reads this exact
+                # literal and requires the UI text to agree, so the two cannot
+                # drift and the UI cannot misdescribe monitors that already exist
+                # in a user's Uptime Kuma instance.
+                mon_id, token = await k.create_push_monitor(
+                    f"pullback: {t.name}", interval, on_added=_persist_id)
+                _persist_id(mon_id)
+            else:
+                mon_id = t.kuma_monitor_id
+                token = await k.finish_push_monitor(mon_id)
+                owed_ops.append("interval")  # the cron may have changed meanwhile
             t.kuma_push_token = token
             session.add(t)
             session.commit()
             if not t.enabled:
-                # A disabled task's monitor must not sit active (and alarm):
-                # pause it now, or owe the pause and retry it.
+                # A disabled task's monitor must not sit active (and alarm).
+                owed_ops.append("active")
+            for i, op in enumerate(owed_ops):
                 try:
-                    await k.set_active(mon_id, False)
+                    if op == "interval":
+                        await k.update_interval(mon_id, interval)
+                    else:
+                        await k.set_active(mon_id, False)
                 except Exception as e:
-                    kuma_sync.record_sync_failure(t.id, e, ("active",))
-                    log.warning("kuma pause for task %s failed: %s", t.id, kuma_sync.safe_error(e))
+                    kuma_sync.record_sync_failure(t.id, e, tuple(owed_ops[i:]))
+                    log.warning("kuma sync for task %s failed: %s", t.id, kuma_sync.safe_error(e))
                     return
             performed = True
         elif t.kuma_enabled and t.kuma_monitor_id and (
@@ -691,9 +711,6 @@ async def _sync_kuma(t: Task, session: Session, prev_kuma: bool = False, prev_cr
         # of this task, or by tools/kuma_reconcile. The error text is the
         # exception class only (it can embed the monitor URL).
         kuma_sync.record_sync_failure(t.id, e)
-        orphan = getattr(e, "monitor_id", None)
-        if orphan is not None:  # half-made monitor Kuma would not delete
-            kuma_sync.record_delete_failure(t.id, orphan, e)
         log.warning("kuma sync for task %s failed: %s", t.id, kuma_sync.safe_error(e))
     else:
         # Clear only when a monitor operation actually ran and succeeded: a
