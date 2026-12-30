@@ -34,6 +34,7 @@ Held by tests/test_snapshot_retention.py.
 import asyncio
 import logging
 import re
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 from pathlib import Path
@@ -225,6 +226,10 @@ def _unavailable(task, what: str, reason: str, rc=None):
     return None, reason
 
 
+# Where zfs lives on a source host; appended to the remote PATH (not replaced).
+REMOTE_SBIN_DIRS = "/usr/local/sbin:/usr/sbin:/sbin"
+
+
 async def list_source_guids(task, source, deadline) -> tuple:
     """(guids, error): guids is {source dataset: {guid}} read-only over ssh, or
     None when unavailable, in which case `error` is a bounded reason (last
@@ -240,6 +245,13 @@ async def list_source_guids(task, source, deadline) -> tuple:
         user = runner.validate_ssh_user(source.user)
         host = runner.validate_ssh_host(source.host)
         depth = ["-r"] if task.syncoid_recursive else ["-d", "1"]
+        # ssh runs ONE string through the source account's shell, whose
+        # non-interactive PATH can omit the sbin dirs where zfs lives. Every
+        # piece is validated above or a literal; the dataset is shell-quoted.
+        remote_cmd = (
+            f'PATH="$PATH:{REMOTE_SBIN_DIRS}"; export PATH; '
+            f"exec zfs list -H -p -t snapshot -o name,guid {' '.join(depth)} {shlex.quote(remote)}"
+        )
         argv = ["ssh", "-i", source.ssh_key_path]
         if source.port and source.port != 22:
             argv += ["-p", str(source.port)]
@@ -248,7 +260,7 @@ async def list_source_guids(task, source, deadline) -> tuple:
             "-o", f"UserKnownHostsFile={settings.data_dir / 'known_hosts'}",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-            f"{user}@{host}", "zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid", *depth, remote,
+            f"{user}@{host}", remote_cmd,
         ]
         loop = asyncio.get_running_loop()
         bound = loop.time() + SOURCE_LISTING_TIMEOUT

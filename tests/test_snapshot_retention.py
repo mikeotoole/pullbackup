@@ -79,7 +79,7 @@ class FakeZfs:
                 raise runner.RunTimeout("fake ssh hung")
             if self.src_fail:
                 return 255, "ssh: connect to host failed"
-            target = argv[-1]
+            target = argv[-1].split()[-1]  # the remote command's last word is the dataset
             lines = []
             for ds, items in self.src.items():
                 if ds == target or ds.startswith(target + "/"):
@@ -1129,3 +1129,54 @@ def test_preview_endpoint_reports_the_reason(sqlite_engine, tmp_path, fake, monk
     ok = client.post(f"/api/tasks/{task.id}/retention/preview",
                      json={"keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0}, auth=auth).json()
     assert ok["source_listing"] is True and ok["source_listing_error"] is None
+
+
+# --- the source's non-interactive SSH PATH lacks the sbin directories --------
+
+def _sh_ssh(sbin, calls):
+    """A fake ssh: runs the remote command through a real `sh` whose PATH has
+    only /usr/bin:/bin (no sbin), the way a non-interactive login does. A fake
+    `zfs` exists only in `sbin`."""
+    async def run(argv, deadline):
+        import subprocess
+        calls.append(list(argv))
+        if argv[0] != "ssh":
+            raise AssertionError(argv)
+        p = subprocess.run(["/bin/sh", "-c", argv[-1]], capture_output=True, text=True,
+                           env={"PATH": "/usr/bin:/bin"})
+        return p.returncode, p.stdout + p.stderr
+    return run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_ok", [True])
+async def test_source_listing_finds_zfs_when_the_ssh_path_lacks_sbin(tmp_path, monkeypatch, remote_ok):
+    sbin = tmp_path / "sbin"
+    sbin.mkdir()
+    z = sbin / "zfs"
+    z.write_text('#!/bin/sh\nfor a; do last="$a"; done\nprintf "%s@s1\\tg1\\n" "$last"\n')
+    z.chmod(0o755)
+    monkeypatch.setattr(sr, "REMOTE_SBIN_DIRS", str(sbin))
+    calls: list = []
+    monkeypatch.setattr(sr, "run_command", _sh_ssh(sbin, calls))
+    guids, err = await sr.list_source_guids(mk_task(), SOURCE, None)
+    assert err is None and guids == {REMOTE: {"g1"}}
+    assert calls[0][-1].endswith(f"-o name,guid -d 1 {REMOTE}")
+
+
+@pytest.mark.asyncio
+async def test_source_listing_without_zfs_anywhere_is_unavailable_and_fail_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(sr, "REMOTE_SBIN_DIRS", str(tmp_path / "empty"))
+    monkeypatch.setattr(sr, "run_command", _sh_ssh(None, []))
+    guids, err = await sr.list_source_guids(mk_task(), SOURCE, None)
+    assert guids is None and "exit 127" in err
+
+
+@pytest.mark.asyncio
+async def test_source_listing_still_validates_the_dataset(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(sr, "run_command", _sh_ssh(None, calls))
+    bad = mk_task()
+    bad.remote_path = "pool; touch /tmp/x"
+    guids, err = await sr.list_source_guids(bad, SOURCE, None)
+    assert guids is None and calls == []
